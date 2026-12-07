@@ -96,7 +96,8 @@ int create_tcp_socket(ttp_parameter_t *parameter)
 
     /* try to get address info for ourselves */
     sprintf(buffer, "%d", parameter->tcp_port);
-    status = getaddrinfo(NULL, buffer, &hints, &info);
+    status = getaddrinfo(parameter->upload_receiver ? "127.0.0.1" : NULL,
+                         buffer, &hints, &info);
     if (status)
 	return warn("Error in getting address information");
 

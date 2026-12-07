@@ -1,0 +1,353 @@
+"""Browse and provision a Tsunami peer over a managed OpenSSH connection."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import socket
+import shlex
+import subprocess
+import tempfile
+from threading import Event
+import time
+
+from tsunami_sftp import list_directory
+
+
+def run_client(args, cancel, *, cwd=None, timeout=None, env=None, input_data=None):
+    if cancel.is_set():
+        raise RuntimeError("Cancelled")
+    deadline = None if timeout is None else time.monotonic() + timeout
+    stdin = subprocess.PIPE if input_data is not None else subprocess.DEVNULL
+    with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=stdin, env=env) as process:
+        while True:
+            try:
+                output, errors = process.communicate(input_data, timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                input_data = None
+                if cancel.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                    process.kill()
+                    process.communicate()
+                    message = "Cancelled" if cancel.is_set() else "Operation timed out"
+                    raise RuntimeError(message) from None
+        diagnostics = os.fsdecode(errors).strip()
+        if process.returncode:
+            raise RuntimeError(diagnostics or os.fsdecode(output).strip() or
+                               f"{Path(args[0]).name} exited with status {process.returncode}")
+        return output, diagnostics
+
+
+def transfer_name(name):
+    request = "./" + name
+    if not name or "/" in name or name in (".", "..") or "\n" in name or "\r" in name:
+        raise ValueError("Tsunami requires a filename without slashes or line breaks")
+    if len(os.fsencode(request)) >= 1023:
+        raise ValueError("Filename is too long for Tsunami")
+    return request
+
+
+def read_output(stream):
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, size - 16384))
+    return os.fsdecode(stream.read()).strip()
+
+
+class RemoteSession:
+    def __init__(self, target, port, server_binary, client_binary):
+        self.target = target
+        self.port = port
+        self.server_binary = server_binary
+        self.client_binary = client_binary
+        self.temp = tempfile.TemporaryDirectory(prefix="tsunami-ssh-", dir="/tmp")
+        self.control = str(Path(self.temp.name) / "control")
+        self.binaries = set()
+
+    def authenticate(self):
+        """Run with the local terminal available for host-key and login prompts."""
+        subprocess.run(
+            ["ssh", "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
+             "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
+             "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10", "--", self.target],
+            check=True,
+        )
+
+    def ssh(self, *arguments, subsystem=False):
+        options = ["-s"] if subsystem else []
+        return ["ssh", "-T", "-S", self.control, "-o", "BatchMode=yes",
+                "-o", "ProxyCommand=false", *options, "--", self.target, *arguments]
+
+    def connect(self, directory, cancel):
+        resolved, _ = run_client(["ssh", "-G", "--", self.target], cancel, timeout=10)
+        self.host = next((line.split(" ", 1)[1] for line in os.fsdecode(resolved).splitlines()
+                          if line.startswith("hostname ")), self.target.rsplit("@", 1)[-1])
+        return self.list(directory, cancel)
+
+    def list(self, directory, cancel):
+        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel)
+
+    def provision(self, name, binary, cancel):
+        if name in self.binaries:
+            return
+        check = f"""
+            set -eu
+            umask 077
+            dir="$HOME/.tsunami-ng"
+            if [ -L "$dir" ]; then
+                echo "Remote ~/.tsunami-ng is a symbolic link" >&2
+                exit 1
+            fi
+            mkdir -p "$dir"
+            if [ -f "$dir/{name}" ] && [ -x "$dir/{name}" ]; then
+                printf installed
+            elif [ -e "$dir/{name}" ] || [ -L "$dir/{name}" ]; then
+                echo "Remote ~/.tsunami-ng/{name} exists but is not executable" >&2
+                exit 1
+            else
+                printf missing
+            fi
+        """
+        status, _ = run_client(self.ssh(check), cancel, timeout=15)
+        if status == b"missing":
+            self.install(name, binary, cancel)
+        elif status != b"installed":
+            raise RuntimeError(f"Unexpected response while checking for remote {name}")
+        self.binaries.add(name)
+
+    def install(self, name, binary, cancel):
+        if not binary.is_file():
+            raise FileNotFoundError(f"Build or supply a Linux {name} binary (looked for {binary})")
+        if "\n" in binary.name or "\r" in binary.name:
+            raise ValueError("The local binary path cannot contain a newline")
+        basename = binary.name.replace("\\", "\\\\").replace('"', '\\"')
+        upload = ".tsunami-ng/.upload-" + secrets.token_hex(12)
+        batch = f'put "./{basename}" "{upload}"\n'.encode(errors="surrogateescape")
+        try:
+            run_client(
+                ["sftp", "-b", "-", "-o", f"ControlPath={self.control}", "-o", "BatchMode=yes",
+                 "-o", "ProxyCommand=false", "--", self.target],
+                cancel, input_data=batch, cwd=binary.parent, timeout=60,
+            )
+            install = f"""
+                set -eu
+                cd "$HOME"
+                chmod 700 {upload}
+                if ! ln -T {upload} .tsunami-ng/{name}; then
+                    test -f .tsunami-ng/{name} && test -x .tsunami-ng/{name}
+                fi
+            """
+            run_client(self.ssh(install), cancel, timeout=15)
+        finally:
+            run_client(self.ssh(f'cd "$HOME" && rm -f {upload}'), Event(), timeout=5)
+
+    @contextmanager
+    def remote_process(self, script, secret, errors):
+        process = subprocess.Popen(self.ssh(script), stdin=subprocess.PIPE, stdout=errors,
+                                   stderr=subprocess.STDOUT)
+        try:
+            process.stdin.write(secret.encode("ascii") + b"\n")
+            process.stdin.flush()
+            yield process
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise RuntimeError("SSH did not acknowledge remote shutdown") from None
+
+    @contextmanager
+    def forward_download(self, cancel):
+        args = ["ssh", "-S", self.control, "-O"]
+        target = ["--", self.target]
+        if cancel.is_set():
+            raise RuntimeError("Cancelled")
+        # Ask the OS for a free loopback port. OpenSSH only supports automatic
+        # allocation for remote forwards, so retry if another process claims it
+        # before the SSH master binds.
+        for attempt in range(3):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+            route = f"127.0.0.1:{port}:127.0.0.1:{self.port}"
+            try:
+                run_client([*args, "forward", "-L", route, *target], Event(), timeout=10)
+                break
+            except RuntimeError as error:
+                if "address already in use" not in str(error).lower() or attempt == 2:
+                    raise RuntimeError(f"Could not open SSH download forwarding: {error}") from error
+        try:
+            if cancel.is_set():
+                raise RuntimeError("Cancelled")
+            yield port
+        finally:
+            run_client([*args, "cancel", "-L", route, *target], Event(), timeout=5)
+
+    @contextmanager
+    def sender(self, source, cancel, probe):
+        request = transfer_name(source.name)
+        # Older cached daemons cannot address UDP independently of TCP.
+        daemon = "tsunamid-ssh"
+        self.provision(daemon, self.server_binary, cancel)
+        secret = secrets.token_hex(32)
+        script = f"""
+            set -eu
+            IFS= read -r TSUNAMI_NG_PASSPHRASE
+            export TSUNAMI_NG_PASSPHRASE
+            receiver=${{SSH_CONNECTION%% *}}
+            case "$receiver" in
+                ""|*[!0-9.]*)
+                    echo "SSH must arrive from an IPv4 address for Tsunami UDP downloads" >&2
+                    exit 1 ;;
+            esac
+            cd {shlex.quote(str(source.parent))}
+            exec 3<&0
+            setsid "$HOME/.tsunami-ng/{daemon}" --managed --port={self.port} \
+                --upload-receiver="$receiver" {shlex.quote(request)} </dev/null &
+            server=$!
+            stop() {{
+                trap - EXIT HUP INT TERM
+                kill -TERM "-$server" 2>/dev/null || kill -TERM "$server" 2>/dev/null || :
+                wait "$server" 2>/dev/null || :
+            }}
+            trap stop EXIT
+            trap 'exit 1' HUP INT TERM
+            cat <&3 >/dev/null
+        """
+        with tempfile.TemporaryFile() as output:
+            try:
+                with self.remote_process(script, secret, output) as process:
+                    deadline = time.monotonic() + 8
+                    ready = str(self.port).encode("ascii")
+                    while process.poll() is None and not cancel.is_set():
+                        if ready in os.pread(output.fileno(), 16384, 0).splitlines():
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Remote Tsunami sender did not open its TCP listener")
+                        cancel.wait(0.1)
+                    else:
+                        raise RuntimeError("Cancelled" if cancel.is_set() else "Remote sender exited")
+                    with self.forward_download(cancel) as forwarded_port:
+                        try:
+                            probe("127.0.0.1", forwarded_port, secret)
+                        except (OSError, RuntimeError, ValueError) as error:
+                            raise RuntimeError(
+                                f"Could not reach remote Tsunami through SSH forwarding: {error}"
+                            ) from error
+                        yield "127.0.0.1", forwarded_port, request, secret
+            except (OSError, RuntimeError) as error:
+                diagnostics = read_output(output)
+                if diagnostics and not cancel.is_set():
+                    raise RuntimeError(f"{error}\n{diagnostics}") from error
+                raise
+
+    def upload(self, source, destination, size, local_server, cancel):
+        request = transfer_name(source.name)
+        transfer_name(destination.name)
+        if source.stat().st_size != size:
+            raise OSError("Local file size changed after it was queued")
+        self.provision("tsunami", self.client_binary, cancel)
+        receiver = socket.gethostbyname(self.host)
+        secret = secrets.token_hex(32)
+        command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}", request]
+        env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
+        with tempfile.TemporaryFile() as errors:
+            sender = subprocess.Popen(command, cwd=source.parent, env=env, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+            try:
+                if not select.select([sender.stdout], [], [], 5)[0]:
+                    raise RuntimeError("Local Tsunami sender did not report its port")
+                port = sender.stdout.readline().strip()
+                if not port.isdigit():
+                    raise RuntimeError(f"Local Tsunami sender failed: {read_output(errors)}")
+                return self.forward_upload(int(port), request, destination, size, secret, cancel)
+            finally:
+                try:
+                    os.killpg(sender.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                sender.wait()
+                sender.stdout.close()
+
+    def forward_upload(self, local_port, request, destination, size, secret, cancel):
+        args = ["ssh", "-S", self.control, "-O"]
+        target = ["--", self.target]
+        route = f"127.0.0.1:{{}}:127.0.0.1:{local_port}"
+        # Finish the forwarding request even if cancelled, so its port is known
+        # and can always be removed from the SSH master.
+        output, _ = run_client([*args, "forward", "-R", route.format(0), *target],
+                               Event(), timeout=10)
+        if not output.strip().isdigit():
+            raise RuntimeError("SSH did not report an upload forwarding port")
+        port = int(output.strip())
+        try:
+            if cancel.is_set():
+                raise RuntimeError("Cancelled")
+            return self.receive_upload(port, request, destination, size, secret, cancel)
+        finally:
+            run_client([*args, "cancel", "-R", route.format(port), *target], Event(), timeout=5)
+
+    def receive_upload(self, port, request, destination, size, secret, cancel):
+        name = shlex.quote("./" + destination.name)
+        script = f"""
+            set -eu
+            IFS= read -r TSUNAMI_NG_PASSPHRASE
+            export TSUNAMI_NG_PASSPHRASE
+            cd {shlex.quote(str(destination.parent))}
+            if [ -e {name} ] || [ -L {name} ]; then
+                echo "Remote destination already exists" >&2
+                exit 1
+            fi
+            stage=$(mktemp -d -- .tsunami-ng.XXXXXXXXXX)
+            receiver=
+            watcher=
+            stop() {{
+                trap - EXIT HUP INT TERM
+                if [ -n "$receiver" ]; then
+                    kill "$receiver" 2>/dev/null || :
+                    wait "$receiver" 2>/dev/null || :
+                fi
+                if [ -n "$watcher" ]; then
+                    kill "$watcher" 2>/dev/null || :
+                    wait "$watcher" 2>/dev/null || :
+                fi
+                rm -rf -- "$stage"
+            }}
+            trap stop EXIT
+            trap 'exit 1' HUP INT TERM
+            exec 3<&0
+            (IFS= read -r unused <&3 || kill -TERM "$$" 2>/dev/null) &
+            watcher=$!
+            "$HOME/.tsunami-ng/tsunami" --download-file 127.0.0.1 {port} {shlex.quote(request)} "$stage/download" </dev/null &
+            receiver=$!
+            wait "$receiver"
+            receiver=
+            if [ "$(stat -c %s -- "$stage/download")" != {size} ]; then
+                echo "Uploaded size differs from the queued file size" >&2
+                exit 1
+            fi
+            ln -T -- "$stage/download" {name}
+        """
+        with tempfile.TemporaryFile() as output:
+            with self.remote_process(script, secret, output) as process:
+                while process.poll() is None:
+                    if cancel.wait(0.2):
+                        raise RuntimeError("Cancelled")
+                details = read_output(output)
+                if process.returncode != 0:
+                    raise RuntimeError(details or "Remote Tsunami receiver failed")
+                return details
+
+    def close(self):
+        try:
+            if Path(self.control).exists():
+                run_client(["ssh", "-S", self.control, "-O", "exit", "--", self.target],
+                           Event(), timeout=5)
+        finally:
+            self.temp.cleanup()

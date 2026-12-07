@@ -61,6 +61,9 @@
  * INFORMATION GENERATED USING SOFTWARE.
  *========================================================================*/
 
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <sys/stat.h>
 #include <stdlib.h>      /* for *alloc() and free()        */
 #include <string.h>      /* for memset(), strdup(), etc.   */
 #include <sys/types.h>   /* for standard system data types */
@@ -299,8 +302,12 @@ int ttp_open_port(ttp_session_t *session)
 	return warn("Could not read UDP port number");
     if (ipv6_yn)
 	((struct sockaddr_in6 *) address)->sin6_port = port;
-    else
-	((struct sockaddr_in *)  address)->sin_port  = port;
+    else {
+        struct sockaddr_in *ipv4 = (struct sockaddr_in *)address;
+        ipv4->sin_port = port;
+        if (session->parameter->upload_receiver)
+            inet_pton(AF_INET, session->parameter->upload_receiver, &ipv4->sin_addr);
+    }
 
     /* print out the port number */
     if (session->parameter->verbose_yn)
@@ -421,9 +428,25 @@ int ttp_open_transfer(ttp_session_t *session)
     #ifndef VSIB_REALTIME
 
     /* try to open the file for reading */
-    xfer->file = fopen(filename, "r");
+    if (param->managed) {
+        for (i = 0; i < param->total_files; i++) {
+            if (strcmp(filename, param->file_names[i]) == 0) {
+                struct stat info;
+                int fd = open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+                if (fd >= 0) {
+                    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode))
+                        xfer->file = fdopen(fd, "r");
+                    if (!xfer->file)
+                        close(fd);
+                }
+                break;
+            }
+        }
+    } else {
+        xfer->file = fopen(filename, "r");
+    }
     if (xfer->file == NULL) {
-        sprintf(g_error, "File '%s' does not exist or cannot be read", filename);
+        snprintf(g_error, MAX_ERROR_MESSAGE, "File '%s' is unavailable", filename);
     	/* signal failure to the client */
     	status = full_write(session->client_fd, "\x008", 1);
     	if (status < 0)

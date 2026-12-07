@@ -68,6 +68,7 @@
 #include <fcntl.h>       /* for the fcntl() function              */
 #include <getopt.h>      /* for getopt_long()                     */
 #include <signal.h>      /* for standard POSIX signal handling    */
+#include <stdint.h>
 #include <stdlib.h>      /* for memory allocation, exit(), etc.   */
 #include <string.h>      /* for memset(), sprintf(), etc.         */
 #include <sys/types.h>   /* for standard system data types        */
@@ -115,6 +116,15 @@ int main(int argc, char *argv[])
     if (server_fd < 0) {
         sprintf(g_error, "Could not create server socket on port %d", parameter.tcp_port);
         return error(g_error);
+    }
+
+    if (parameter.upload_receiver) {
+        struct sockaddr_in bound;
+        socklen_t length = sizeof(bound);
+        if (getsockname(server_fd, (struct sockaddr *)&bound, &length) < 0)
+            error("Could not report the upload listener port");
+        printf("%u\n", ntohs(bound.sin_port));
+        fflush(stdout);
     }
 
     /* install a signal handler for our children */
@@ -464,6 +474,10 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
                      { "buffer",     1, NULL, 'b' },
                      { "hbtimeout",  1, NULL, 'h' },
                      { "v",          0, NULL, 'v' },
+                     #ifndef VSIB_REALTIME
+                     { "managed",    0, NULL, 'm' },
+                     { "upload-receiver", 1, NULL, 'U' },
+                     #endif
                      #ifdef VSIB_REALTIME
                      { "vsibmode",   1, NULL, 'M' },
                      { "vsibskip",   1, NULL, 'S' },
@@ -497,6 +511,13 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
         /* --secret=s   : shared secret for the client and server */
         case 's':  parameter->secret     = (unsigned char*)optarg;
              break;
+
+        #ifndef VSIB_REALTIME
+        case 'm': parameter->managed = 1;
+             break;
+        case 'U': parameter->upload_receiver = optarg;
+             break;
+        #endif
 
         /* --buffer=i   : size of socket buffer */
         case 'b':  parameter->udp_buffer = atoi(optarg);
@@ -553,15 +574,33 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
     }
     }
 
+    if (parameter->upload_receiver) {
+        struct in_addr address;
+        if (!parameter->managed || parameter->ipv6_yn ||
+            inet_pton(AF_INET, parameter->upload_receiver, &address) != 1)
+            error("Upload receiver requires managed mode and an IPv4 address");
+    }
+    if (parameter->managed) {
+        const char *secret = getenv("TSUNAMI_NG_PASSPHRASE");
+        if (!secret || strlen(secret) < 32)
+            error("Managed mode requires a session passphrase");
+        parameter->secret = (const unsigned char *)secret;
+        if (argc - optind > UINT16_MAX)
+            error("Too many shared files");
+    }
+
     if (argc>optind) {
         int counter;
         parameter->file_names = argv+optind;
         parameter->file_name_size = 0;
         parameter->total_files = argc-optind;
         parameter->file_sizes = (size_t*)malloc(sizeof(size_t) * parameter->total_files);
+        if (!parameter->file_sizes)
+            error("Could not allocate the shared file list");
         fprintf(stderr, "\nThe specified %d files will be listed on GET *:\n", parameter->total_files);
         for (counter=0; counter < argc-optind; counter++) {
-            stat(parameter->file_names[counter], &filestat);
+            if (stat(parameter->file_names[counter], &filestat) < 0)
+                error("Could not stat a shared file");
             parameter->file_sizes[counter] = filestat.st_size;
             parameter->file_name_size += strlen(parameter->file_names[counter])+1;
             fprintf(stderr, " %3d)   %-20s  %llu bytes\n", counter+1, parameter->file_names[counter], (ull_t)parameter->file_sizes[counter]);

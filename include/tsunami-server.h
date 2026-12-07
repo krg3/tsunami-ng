@@ -116,6 +116,8 @@ typedef struct {
     int                 slotnumber;     /* Slot number for distributed transfer       */
     int                 totalslots;     /* How many slots do we have?                 */
     int                 samplerate;     /* Sample rate in MHz (optional)              */
+    const char          *upload_receiver; /* IPv4 UDP address when TCP is forwarded */
+    int                 managed;       /* Restrict requests to the configured share */
     char                **file_names;   /* Store the local file_names on server       */
     size_t              *file_sizes;    /* Store the local file sizes on server       */
     u_int16_t           file_name_size; /* Store the total size of the array          */

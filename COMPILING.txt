@@ -84,3 +84,63 @@ Compiling
        request, fast, discards duplicates, may improve disk I/O 
        since more contiguous access on server side
        
+
+Terminal file manager
+=====================
+
+ On a clean checkout, build the standard client and server with a C
+ compiler and make. The terminal interface requires Python 3.8 or newer
+ with curses.
+
+   make -f Makefile.tui
+   ./tsunami-ng
+
+ If you built the client outside the checkout, supply its path with
+ `./tsunami-ng --client /path/to/tsunami`.
+
+ Press F2 and enter an SSH target (user@host or an alias from your SSH
+ config), the Tsunami TCP port (46224 by default), and the starting
+ remote directory. The directory defaults to the remote home. The right
+ pane uses SFTP to list directories and regular files.
+
+ Tab moves between panes. Press Enter to open a directory, including ..
+ to go up. F5 queues the selected file for copying to the directory in
+ the opposite pane. On a remote file, Enter also queues a download.
+ Queued transfers keep their source and destination paths as you browse.
+ Transfers run one at a time and preserve existing destination files.
+
+ OpenSSH handles host-key verification and login prompts. The file
+ manager installs missing Linux binaries via SFTP under ~/.tsunami-ng
+ when first needed. Downloads need tsunamid on the remote host and
+ uploads need tsunami there. For a different remote architecture or
+ runtime use --server-binary /path/to/tsunamid and
+ --remote-client-binary /path/to/tsunami. Use current builds for both.
+ A download starts a remote sender for the selected file and stops it
+ when the transfer ends. Quitting or changing servers closes the
+ managed SSH session. Installed binaries remain available for reuse.
+
+ Managed transfers use SSH forwarding for TCP control and direct IPv4
+ UDP for file data. The SSH server must permit local forwards for
+ downloads and remote forwards for uploads. The selected remote TCP
+ port is bound to loopback during downloads. The current sender is
+ cached as ~/.tsunami-ng/tsunamid-ssh.
+
+ The receiving machine needs to accept UDP on port 46224 (or the next
+ free port Tsunami selects). For downloads the remote sender targets the
+ SSH client's IPv4 address as seen by the server. For uploads the
+ configured SSH HostName must resolve to an IPv4 address reachable by UDP.
+
+ For an already-running Tsunami server, launch ./tsunami-ng --direct
+ for download-only access with Tsunami's shared-file listing. For a
+ custom shared secret in direct mode, set TSUNAMI_NG_PASSPHRASE in
+ the file manager's environment.
+
+ F4 cycles through Classic, Solarized Dark, and Dracula. F6 refreshes
+ the panes, F7 opens the transfer log with diagnostics, F8 cancels the
+ current operation, and F10 or q quits. Press . to toggle hidden
+ entries. The theme is saved under [appearance] in
+ ~/.config/tsunami-ng/tsunami-ng.conf.
+
+ Each new transfer log line, including diagnostics, shows local time
+ and the UTC offset. History is appended to
+ ~/.config/tsunami-ng/tsunami-ng.log.

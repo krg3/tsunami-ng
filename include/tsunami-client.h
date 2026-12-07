@@ -185,6 +185,7 @@ typedef struct {
     u_int16_t           faster_num;               /* the numerator of the decrease-IPD factor    */
     u_int16_t           faster_den;               /* the denominator of the decrease-IPD factor  */
     u_int16_t           history;                  /* percentage of history to keep in rates      */
+    int                 file_manager;             /* bounded waits for unattended transfers */
     u_char              lossless;                 /* 1 for lossless, 0 for data rate priority    */
     u_int32_t           losswindow_ms;            /* data rate priority: time window for re-tx's */
     u_char              blockdump;                /* 1 to write received block bitmap to a file  */
@@ -238,8 +239,9 @@ int            command_help          (command_t *command, ttp_session_t *session
 int            command_quit          (command_t *command, ttp_session_t *session);
 int            command_set           (command_t *command, ttp_parameter_t *parameter);
 int            command_dir           (command_t *command, ttp_session_t *session);
+int            command_dir_output    (ttp_session_t *session, FILE *output, int machine);
 
-inline int     got_block             (ttp_session_t* session, u_int32_t blocknr);
+int            got_block             (ttp_session_t* session, u_int32_t blocknr);
 
 /* config.c */
 void           reset_client          (ttp_parameter_t *parameter);

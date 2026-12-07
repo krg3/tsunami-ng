@@ -62,6 +62,7 @@
  *========================================================================*/
 
 #include <pthread.h>      /* for the pthreads library              */
+#include <errno.h>
 #include <stdlib.h>       /* for *alloc() and free()               */
 #include <string.h>       /* for standard string routines          */
 #include <sys/socket.h>   /* for the BSD socket library            */
@@ -147,8 +148,10 @@ ttp_session_t *command_connect(command_t *command, ttp_parameter_t *parameter)
     /* obtain our client socket */
     server_fd = create_tcp_socket(session, parameter->server_name, parameter->server_port);
     if (server_fd < 0) {
-	sprintf(g_error, "Could not connect to %s:%d.", parameter->server_name, parameter->server_port);
+	snprintf(g_error, MAX_ERROR_MESSAGE, "Could not connect to %s:%d.",
+                 parameter->server_name, parameter->server_port);
 	warn(g_error);
+        free(session);
 	return NULL;
     }
 
@@ -194,50 +197,72 @@ ttp_session_t *command_connect(command_t *command, ttp_parameter_t *parameter)
 }
 
 
-/*------------------------------------------------------------------------
- * int command_dir(command_t *command, ttp_session_t *session);
- *
- * Tries to request a list of server shared files and their sizes.
- * Returns 0 on a successful transfer and nonzero on an error condition.
- * Allocates and fills out session->fileslist struct, the caller needs to 
- * free it after use.
- *------------------------------------------------------------------------*/
+static int read_directory_field(FILE *stream, char *field, size_t capacity)
+{
+    for (size_t i = 0; i < capacity; i++) {
+        int byte = fgetc(stream);
+        if (byte == EOF)
+            break;
+        field[i] = byte;
+        if (byte == 0)
+            return 0;
+    }
+    return warn("Invalid or truncated directory response");
+}
+
+/* A directory response contains a count, then NUL-terminated name/size pairs. */
+int command_dir_output(ttp_session_t *session, FILE *output, int machine)
+{
+    char field[2048], name[2048], *end;
+    unsigned long count;
+    unsigned long long size;
+    int first;
+
+    if (session == NULL || session->server == NULL)
+        return warn("Not connected to a Tsunami server");
+    if (fprintf(session->server, "%s\n", TS_DIRLIST_HACK_CMD) < 0 ||
+        fflush(session->server))
+        return warn("Could not request shared files");
+
+    first = fgetc(session->server);
+    if (first == 8)
+        return warn("Server does not support listing shared files");
+    if (first < '0' || first > '9' ||
+        read_directory_field(session->server, field + 1, sizeof(field) - 1) < 0)
+        return warn("Invalid directory response");
+    field[0] = first;
+    count = strtoul(field, &end, 10);
+    if (*end || count > 65535)
+        return warn("Invalid shared file count");
+
+    if (!machine)
+        fprintf(output, "Remote file list:\n");
+    for (unsigned long i = 0; i < count; i++) {
+        if (read_directory_field(session->server, name, sizeof(name)) < 0 ||
+            read_directory_field(session->server, field, sizeof(field)) < 0)
+            return -1;
+        errno = 0;
+        size = strtoull(field, &end, 10);
+        if (field[0] < '0' || field[0] > '9' || *end || errno)
+            return warn("Invalid shared file size");
+        if (machine) {
+            if (fwrite(name, 1, strlen(name) + 1, output) != strlen(name) + 1 ||
+                fprintf(output, "%llu%c", size, 0) < 0)
+                return warn("Could not write shared file listing");
+        } else {
+            fprintf(output, " %2lu) %-64s%8llu bytes\n", i + 1, name, size);
+        }
+    }
+    if (!machine)
+        fputc('\n', output);
+    if (fputc(0, session->server) == EOF || fflush(session->server))
+        return warn("Could not acknowledge shared file listing");
+    return 0;
+}
+
 int command_dir(command_t *command, ttp_session_t *session)
 {
-    u_char    result;
-    char      read_str[2048];
-    u_int16_t num_files, i;
-    size_t    filelen;
-    u_int16_t status = 0;
-    
-    /* make sure that we have an open session */
-    if (session == NULL || session->server == NULL)
-	return warn("Not connected to a Tsunami server");
-
-    /* send request and parse the result */
-    fprintf(session->server, "%s\n", TS_DIRLIST_HACK_CMD);
-    
-    status = fread(&result, 1, 1, session->server);
-    if (status < 1)
-        return warn("Could not read response to directory request");
-    if (result == 8)
-        return warn("Server does no support listing of shared files");
-    
-    read_str[0] = result;  
-    fread_line(session->server, &read_str[1], sizeof(read_str)-2);
-    num_files = atoi(read_str);
-    
-    fprintf(stderr, "Remote file list:\n");
-    for (i=0; i<num_files; i++) {
-        fread_line(session->server, read_str, sizeof(read_str)-1);
-        fprintf(stderr, " %2d) %-64s", i+1, read_str);
-        fread_line(session->server, read_str, sizeof(read_str)-1);
-        filelen = atol(read_str);
-        fprintf(stderr, "%8Lu bytes\n", (ull_t)filelen);
-    } 
-    fprintf(stderr, "\n");
-    fwrite("\0", 1, 1, session->server);
-    return 0;
+    return command_dir_output(session, stderr, 0);
 }
 
 
@@ -266,6 +291,7 @@ int command_get(command_t *command, ttp_session_t *session)
     ttp_transfer_t *xfer          = &(session->transfer);
     retransmit_t   *rexmit        = &(session->transfer.retransmit);
     int             status = 0;
+    int             transfer_failed = 0;
     pthread_t       disk_thread_id = 0;
 
     /* The following variables will be used only in multiple file transfer
@@ -382,6 +408,11 @@ int command_get(command_t *command, ttp_session_t *session)
     /* create the UDP data socket */
     if (ttp_open_port(session) < 0)
 	return warn("Creation of data socket failed");
+    if (session->parameter->file_manager) {
+        struct timeval idle = {15, 0};
+        if (setsockopt(xfer->udp_fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle)) < 0)
+            return warn("Could not set the Tsunami UDP idle timeout");
+    }
 
     /* allocate the retransmission table */
     rexmit->table = (u_int32_t *) calloc(DEFAULT_TABLE_SIZE, sizeof(u_int32_t));
@@ -432,6 +463,8 @@ int command_get(command_t *command, ttp_session_t *session)
       /* try to receive a datagram */
       status = recvfrom(xfer->udp_fd, local_datagram, 6 + session->parameter->block_size, 0, NULL, 0);
       if (status < 0) {
+          if (session->parameter->file_manager && (errno == EAGAIN || errno == EWOULDBLOCK))
+              error("No Tsunami UDP packets received for 15 seconds");
           warn("UDP data transmission error");
           printf("Apparently frozen transfer, trying to do retransmit request\n");
           if (ttp_repeat_retransmit(session) < 0) {  /* repeat our requests */
@@ -686,7 +719,11 @@ int command_get(command_t *command, ttp_session_t *session)
     }
 
     /* close our open files */
-    if (xfer->file     != NULL) { fclose(xfer->file);    xfer->file     = NULL; }
+    if (xfer->file != NULL) {
+        transfer_failed |= fclose(xfer->file) != 0;
+        xfer->file = NULL;
+    }
+    transfer_failed |= session->parameter->lossless && xfer->stats.total_lost != 0;
 
     /* deallocate memory */
     ring_destroy(xfer->ring_buffer);
@@ -711,8 +748,7 @@ int command_get(command_t *command, ttp_session_t *session)
        free(file_names);
     }
 
-    /* we succeeded */
-    return 0;
+    return transfer_failed ? warn("Transfer incomplete or local write failed") : 0;
 
  abort:
     fprintf(stderr, "Transfer not successful.  (WARNING: You may need to reconnect.)\n\n");
@@ -978,7 +1014,7 @@ int parse_fraction(const char *fraction, u_int16_t *num, u_int16_t *den)
  *
  * Returns non-0 if the block has already been received
  *------------------------------------------------------------------------*/
-inline int got_block(ttp_session_t* session, u_int32_t blocknr)
+int got_block(ttp_session_t* session, u_int32_t blocknr)
 {
     if (blocknr > session->transfer.block_count)
         return 1;

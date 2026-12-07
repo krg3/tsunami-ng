@@ -1,0 +1,150 @@
+"""Read directory attributes over the SFTP v3 subsystem."""
+import os
+import selectors
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+
+
+def uint(value):
+    return struct.pack(">I", value)
+
+
+def string(value):
+    return uint(len(value)) + value
+
+
+class Packet:
+    def __init__(self, data):
+        self.data = memoryview(data)
+        self.offset = 0
+
+    def take(self, length):
+        end = self.offset + length
+        if end > len(self.data):
+            raise ValueError("Truncated SFTP packet")
+        result = self.data[self.offset:end]
+        self.offset = end
+        return result
+
+    def number(self, length=4):
+        return int.from_bytes(self.take(length), "big")
+
+    def string(self):
+        return bytes(self.take(self.number()))
+
+    def attributes(self):
+        flags = self.number()
+        size = self.number(8) if flags & 1 else 0
+        if flags & 2:
+            self.take(8)
+        permissions = self.number() if flags & 4 else 0
+        if flags & 8:
+            self.take(8)
+        if flags & 0x80000000:
+            for _ in range(self.number()):
+                self.string()
+                self.string()
+        return permissions, size
+
+
+class DirectoryReader:
+    INIT, VERSION, CLOSE, OPENDIR, READDIR, REALPATH = 1, 2, 4, 11, 12, 16
+    STATUS, HANDLE, NAME = 101, 102, 104
+
+    def __init__(self, process, cancel):
+        self.process = process
+        self.cancel = cancel
+        self.request_id = 0
+
+    def read(self, length):
+        result = bytearray()
+        deadline = time.monotonic() + 15
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.process.stdout, selectors.EVENT_READ)
+            while len(result) < length:
+                if self.cancel.is_set():
+                    raise RuntimeError("Cancelled")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("SFTP did not respond")
+                if selector.select(0.2):
+                    chunk = os.read(self.process.stdout.fileno(), length - len(result))
+                    if not chunk:
+                        raise RuntimeError("SFTP connection closed")
+                    result.extend(chunk)
+        return result
+
+    def exchange(self, kind, payload):
+        body = bytes([kind]) + payload
+        self.process.stdin.write(uint(len(body)) + body)
+        self.process.stdin.flush()
+        length = int.from_bytes(self.read(4), "big")
+        if not 1 <= length <= 1024 * 1024:
+            raise ValueError("Invalid SFTP packet size")
+        packet = Packet(self.read(length))
+        return packet.number(1), packet
+
+    def request(self, kind, payload, expected):
+        self.request_id += 1
+        response, packet = self.exchange(kind, uint(self.request_id) + payload)
+        if packet.number() != self.request_id:
+            raise ValueError("Unexpected SFTP request ID")
+        if response == self.STATUS:
+            status = packet.number()
+            if (kind == self.READDIR and status == 1) or (kind == self.CLOSE and status == 0):
+                return None
+            message = os.fsdecode(packet.string())
+            raise RuntimeError(f"SFTP: {message or f'status {status}'}")
+        if response != expected:
+            raise ValueError("Unexpected SFTP response")
+        return packet
+
+    def list(self, path):
+        kind, response = self.exchange(self.INIT, uint(3))
+        if kind != self.VERSION or response.number() != 3:
+            raise ValueError("Server does not support SFTP v3")
+        resolved = self.request(self.REALPATH, string(os.fsencode(path)), self.NAME)
+        if resolved.number() != 1:
+            raise ValueError("Unexpected SFTP path response")
+        canonical = resolved.string()
+        if not canonical.startswith(b"/"):
+            raise ValueError("SFTP did not return an absolute directory path")
+        handle = self.request(self.OPENDIR, string(canonical), self.HANDLE).string()
+        entries = []
+        while True:
+            batch = self.request(self.READDIR, string(handle), self.NAME)
+            if batch is None:
+                break
+            for _ in range(batch.number()):
+                name = batch.string()
+                batch.string()  # Human-readable long name is server-dependent.
+                mode, size = batch.attributes()
+                if name not in (b"", b".", b"..") and b"/" not in name and b"\0" not in name:
+                    if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
+                        entries.append((os.fsdecode(name), size, stat.S_ISDIR(mode)))
+        self.request(self.CLOSE, string(handle), self.STATUS)
+        return os.fsdecode(canonical), entries
+
+
+def list_directory(command, path, cancel):
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=errors)
+        try:
+            return DirectoryReader(process, cancel).list(path)
+        except (OSError, RuntimeError, ValueError) as error:
+            diagnostics = os.fsdecode(os.pread(errors.fileno(), 4096, 0)).strip()
+            if diagnostics:
+                raise RuntimeError(f"{error}: {diagnostics}") from error
+            raise
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait()

@@ -78,6 +78,65 @@
 void parse_command(command_t *command, char *buffer);
 
 
+#ifndef VSIB_REALTIME
+/* Direct argument interface for the terminal file manager. */
+static int run_file_manager_command(int argc, const char *argv[],
+                                    ttp_parameter_t *parameter)
+{
+    int listing = !strcmp(argv[1], "--list-files");
+    int probe = !strcmp(argv[1], "--probe");
+    command_t connect = {0};
+    ttp_session_t *session;
+    const char *secret = getenv("TSUNAMI_NG_PASSPHRASE");
+    char *end;
+    long port;
+    int result;
+
+    if (argc != ((listing || probe) ? 4 : 6)) {
+        fprintf(stderr, "Expected host and port, followed by remote and local filenames for downloads.\n");
+        return EXIT_FAILURE;
+    }
+    port = strtol(argv[3], &end, 10);
+    if (*end || port < 1 || port > 65535)
+        return EXIT_FAILURE;
+    if (!listing && !probe && (!argv[4][0] || strlen(argv[4]) >= 1023 ||
+                     strpbrk(argv[4], "\r\n") || !strcmp(argv[4], "*") ||
+                     !strcmp(argv[4], TS_DIRLIST_HACK_CMD))) {
+        fprintf(stderr, "Filename cannot be requested using the Tsunami protocol.\n");
+        return EXIT_FAILURE;
+    }
+    connect = (command_t){3, {"connect", argv[2], argv[3]}};
+    parameter->verbose_yn = 0;
+    parameter->transcript_yn = 0;
+    parameter->lossless = 1;
+    parameter->file_manager = 1;
+    if (secret && *secret) {
+        parameter->passphrase = strdup(secret);
+        if (!parameter->passphrase)
+            return EXIT_FAILURE;
+    }
+    session = command_connect(&connect, parameter);
+    if (!session)
+        return EXIT_FAILURE;
+    if (listing) {
+        result = command_dir_output(session, stdout, 1);
+        if (fflush(stdout))
+            result = -1;
+    } else if (probe) {
+        result = 0;
+    } else {
+        command_t get = {3, {"get", argv[4], argv[5]}};
+        result = command_get(&get, session);
+    }
+    command_close(NULL, session);
+    free(session);
+    free(parameter->server_name);
+    free(parameter->passphrase);
+    return result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif
+
+
 /*------------------------------------------------------------------------
  * MAIN PROGRAM
  *------------------------------------------------------------------------*/
@@ -94,6 +153,12 @@ int main(int argc, const char *argv[])
     /* reset the client */
     memset(&parameter, 0, sizeof(parameter));
     reset_client(&parameter);
+
+#ifndef VSIB_REALTIME
+    if (argc > 1 && (!strcmp(argv[1], "--list-files") || !strcmp(argv[1], "--probe") ||
+                     !strcmp(argv[1], "--download-file")))
+        return run_file_manager_command(argc, argv, &parameter);
+#endif
 
     /* show version / build information */
     #ifdef VSIB_REALTIME

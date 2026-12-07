@@ -1,0 +1,16 @@
+# Build the terminal file manager's client and server from the shipped C sources.
+.PHONY: tui
+tui: client/tsunami server/tsunamid
+
+CFLAGS ?= -O2
+tui_cppflags = -Iinclude -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
+tui_common = common/common.c common/error.c common/md5.c
+tui_client = $(addprefix client/,command.c config.c io.c main.c network.c protocol.c ring.c transcript.c)
+tui_server = $(addprefix server/,config.c io.c log.c main.c network.c protocol.c transcript.c)
+tui_headers = $(wildcard include/*.h)
+
+client/tsunami: $(tui_client) $(tui_common) $(tui_headers) client/network_v4.c client/network_v6.c
+	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(tui_client) $(tui_common) $(LDLIBS)
+
+server/tsunamid: $(tui_server) $(tui_common) $(tui_headers)
+	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(tui_server) $(tui_common) $(LDLIBS)
