@@ -143,8 +143,35 @@ class RemoteSession:
             run_client(self.ssh(f'cd "$HOME" && rm -f {upload}'), Event(), timeout=5)
 
     @contextmanager
-    def remote_process(self, script, secret, errors):
-        process = subprocess.Popen(self.ssh(script), stdin=subprocess.PIPE, stdout=errors,
+    def remote_process(self, script, secret, errors, direction):
+        # Keep stdout on the SSH channel for readiness checks and local diagnostics.
+        # The FIFO lets the transfer shell keep its existing exit status and traps.
+        logging = f"""
+            set -eu
+            IFS= read -r TSUNAMI_NG_PASSPHRASE
+            export TSUNAMI_NG_PASSPHRASE
+            transfer_umask=$(umask)
+            umask 077
+            log_dir="$HOME/.tsunami-ng/logs"
+            if [ -L "$log_dir" ]; then
+                echo "Remote Tsunami log directory is a symbolic link" >&2
+                exit 1
+            fi
+            mkdir -p -- "$log_dir"
+            log=$(mktemp -- "$log_dir/{direction}.XXXXXXXXXX")
+            pipe_dir=$(mktemp -d)
+            pipe="$pipe_dir/output"
+            trap 'rm -f -- "$pipe"; rmdir -- "$pipe_dir"' EXIT
+            mkfifo -- "$pipe"
+            tee -a -- "$log" <"$pipe" &
+            exec >"$pipe" 2>&1
+            rm -- "$pipe"
+            rmdir -- "$pipe_dir"
+            trap - EXIT
+            umask "$transfer_umask"
+            printf '%s Remote Tsunami log: %s\\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$log"
+        """
+        process = subprocess.Popen(self.ssh(logging + script), stdin=subprocess.PIPE, stdout=errors,
                                    stderr=subprocess.STDOUT)
         try:
             process.stdin.write(secret.encode("ascii") + b"\n")
@@ -197,15 +224,13 @@ class RemoteSession:
         self.provision(daemon, self.server_binary, cancel)
         secret = secrets.token_hex(32)
         script = f"""
-            set -eu
-            IFS= read -r TSUNAMI_NG_PASSPHRASE
-            export TSUNAMI_NG_PASSPHRASE
             receiver=${{SSH_CONNECTION%% *}}
             case "$receiver" in
                 ""|*[!0-9.]*)
                     echo "SSH must arrive from an IPv4 address for Tsunami UDP downloads" >&2
                     exit 1 ;;
             esac
+            printf 'Sending UDP to %s\\n' "$receiver"
             cd {shlex.quote(str(source.parent))}
             exec 3<&0
             setsid "$HOME/.tsunami-ng/{daemon}" --managed --port={self.port} \
@@ -222,7 +247,7 @@ class RemoteSession:
         """
         with tempfile.TemporaryFile() as output:
             try:
-                with self.remote_process(script, secret, output) as process:
+                with self.remote_process(script, secret, output, "download") as process:
                     deadline = time.monotonic() + 8
                     ready = str(self.port).encode("ascii")
                     while process.poll() is None and not cancel.is_set():
@@ -257,23 +282,32 @@ class RemoteSession:
         secret = secrets.token_hex(32)
         command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}", request]
         env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
+        udp_target = f"Sending UDP to {receiver}"
         with tempfile.TemporaryFile() as errors:
             sender = subprocess.Popen(command, cwd=source.parent, env=env, start_new_session=True,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
             try:
-                if not select.select([sender.stdout], [], [], 5)[0]:
-                    raise RuntimeError("Local Tsunami sender did not report its port")
-                port = sender.stdout.readline().strip()
-                if not port.isdigit():
-                    raise RuntimeError(f"Local Tsunami sender failed: {read_output(errors)}")
-                return self.forward_upload(int(port), request, destination, size, secret, cancel)
-            finally:
                 try:
-                    os.killpg(sender.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                sender.wait()
-                sender.stdout.close()
+                    if not select.select([sender.stdout], [], [], 5)[0]:
+                        raise RuntimeError("Local Tsunami sender did not report its port")
+                    port = sender.stdout.readline().strip()
+                    if not port.isdigit():
+                        raise RuntimeError("Local Tsunami sender failed to start")
+                    details = self.forward_upload(int(port), request, destination, size, secret, cancel)
+                finally:
+                    try:
+                        os.killpg(sender.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    sender.wait()
+                    sender.stdout.close()
+            except (OSError, RuntimeError) as error:
+                if not cancel.is_set():
+                    diagnostics = read_output(errors)
+                    raise RuntimeError("\n".join(filter(None, (str(error), udp_target, diagnostics)))) from error
+                raise
+            diagnostics = read_output(errors)
+            return "\n".join(filter(None, (udp_target, details, diagnostics)))
 
     def forward_upload(self, local_port, request, destination, size, secret, cancel):
         args = ["ssh", "-S", self.control, "-O"]
@@ -296,9 +330,6 @@ class RemoteSession:
     def receive_upload(self, port, request, destination, size, secret, cancel):
         name = shlex.quote("./" + destination.name)
         script = f"""
-            set -eu
-            IFS= read -r TSUNAMI_NG_PASSPHRASE
-            export TSUNAMI_NG_PASSPHRASE
             cd {shlex.quote(str(destination.parent))}
             if [ -e {name} ] || [ -L {name} ]; then
                 echo "Remote destination already exists" >&2
@@ -335,7 +366,7 @@ class RemoteSession:
             ln -T -- "$stage/download" {name}
         """
         with tempfile.TemporaryFile() as output:
-            with self.remote_process(script, secret, output) as process:
+            with self.remote_process(script, secret, output, "upload") as process:
                 while process.poll() is None:
                     if cancel.wait(0.2):
                         raise RuntimeError("Cancelled")

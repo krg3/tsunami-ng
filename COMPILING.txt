@@ -143,4 +143,7 @@ Terminal file manager
 
  Each new transfer log line, including diagnostics, shows local time
  and the UTC offset. History is appended to
- ~/.config/tsunami-ng/tsunami-ng.log.
+ ~/.config/tsunami-ng/tsunami-ng.log on the machine running the file
+ manager. Managed transfers also save the remote Tsunami process output
+ under ~/.tsunami-ng/logs/ on the SSH host, in a separate upload.* or
+ download.* file for each transfer attempt that starts a remote process.
