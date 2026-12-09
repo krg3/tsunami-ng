@@ -1,0 +1,321 @@
+"""What the GTK and Qt desktop file managers share: choosing a toolkit, and the
+wording, colours and actions that do not depend on one."""
+from configparser import ConfigParser, Error as ConfigError
+import importlib.util
+import os
+from pathlib import Path, PurePosixPath
+
+from tsunami_manager import TOOLKITS, FileManager, duration, file_size, printable, transfer_rate
+from tsunami_profiles import Bookmark, Connection
+
+ICON = Path(__file__).resolve().parent / "icons" / "tsunami-ng.png"
+LAUNCHER = Path(__file__).resolve().parent / "tsunami-ng-gui"
+
+# Desktops built on Qt, as XDG_CURRENT_DESKTOP and DESKTOP_SESSION name them.
+QT_DESKTOPS = {"kde", "plasma", "plasmawayland", "lxqt", "razor", "deepin", "dde", "ukui", "lumina", "trinity"}
+
+
+def desktop_names(environ=os.environ):
+    names = [name.strip().lower() for name in environ.get("XDG_CURRENT_DESKTOP", "").split(":")]
+    names.append(environ.get("DESKTOP_SESSION", "").strip().lower().rsplit("/", 1)[-1])
+    if environ.get("KDE_FULL_SESSION", "").lower() == "true":
+        names.append("kde")
+    return [name for name in names if name]
+
+
+def preferred_toolkit(environ=os.environ):
+    return "qt" if any(name in QT_DESKTOPS for name in desktop_names(environ)) else "gtk"
+
+
+def saved_toolkit(config_path):
+    config = ConfigParser(interpolation=None)
+    try:
+        with open(config_path, encoding="utf-8", errors="surrogateescape") as stream:
+            config.read_file(stream)
+    except (OSError, ConfigError):
+        return "auto"
+    choice = config.get("appearance", "toolkit", fallback="auto").strip().lower()
+    return choice if choice in TOOLKITS else "auto"
+
+
+def qt_binding():
+    """The installed Qt for Python binding to use, or None."""
+    for name in ("PySide6", "PyQt6"):
+        if importlib.util.find_spec(name) is not None:
+            return name
+    return None
+
+
+def gtk_available():
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk  # noqa: F401
+    except (ImportError, ValueError):
+        return False
+    return True
+
+
+def choose_toolkit(requested="auto", environ=os.environ):
+    """(toolkit, note): the toolkit to start, or None if neither is installed, and anything
+    worth telling the user about the choice."""
+    available = {"qt": qt_binding() is not None, "gtk": None}
+
+    def usable(toolkit):
+        if available[toolkit] is None:
+            available[toolkit] = gtk_available()
+        return available[toolkit]
+
+    if requested in ("gtk", "qt"):
+        if usable(requested):
+            return requested, ""
+        other = "gtk" if requested == "qt" else "qt"
+        missing = ("Qt for Python (python3-pyside6 or python3-pyqt6)" if requested == "qt"
+                   else "GTK 3 and PyGObject")
+        if usable(other):
+            return other, f"{missing} is not installed, so the {other.upper()} interface is used instead"
+        return None, f"{missing} is not installed"
+    preferred = preferred_toolkit(environ)
+    if usable(preferred):
+        return preferred, ""
+    other = "gtk" if preferred == "qt" else "qt"
+    if usable(other):
+        note = ("This looks like a Qt desktop; install python3-pyside6 or python3-pyqt6 for a matching interface"
+                if preferred == "qt" else "")
+        return other, note
+    return None, "Install GTK 3 and PyGObject (python3-gi), or Qt for Python (python3-pyside6)"
+
+
+# Queue and status wording
+
+VERIFIED_TEXT = {"Checking": "Checking…", "Verified": "✓ Verified", "Mismatch": "✗ Mismatch"}
+# Mid tones that read on both the light and dark themes.
+VERIFIED_COLOURS = {"Verified": "#2f9a5a", "Mismatch": "#d8473b"}
+
+QUEUE_COLUMNS = (("Direction", 90), ("File", 180), ("Destination", 230), ("Size", 85),
+                 ("Priority", 75), ("Status", 95), ("Progress", 75), ("Rate", 95), ("ETA", 70),
+                 ("Verified", 95))
+
+QUEUE_BUTTON = {
+    "running": ("Stop queue", "media-playback-pause", "Let the current transfer finish, then wait"),
+    "stopping": ("Stopping…", "media-playback-pause",
+                 "The current transfer will finish, then the queue waits. Click to keep the queue running."),
+    "stopped": ("Start queue", "media-playback-start", "Start transferring queued files"),
+}
+
+THEME_CHOICES = (("system", "Follow system"), ("light", "Light"), ("dark", "Dark"))
+TOOLKIT_CHOICES = (("auto", "Automatic"), ("gtk", "GTK"), ("qt", "Qt"))
+
+
+def queue_row(job):
+    active = job.status in ("Receiving", "Sending") and not job.entry.directory
+    if active:
+        progress, rate = f"{job.percent:.0f}%", transfer_rate(job.rate)
+        eta = duration(job.eta) if job.eta is not None else ""
+    elif job.status == "Done" and not job.entry.directory:
+        progress, rate, eta = "100%", transfer_rate(job.average), ""
+    else:
+        progress = rate = eta = ""
+    return ("Download" if job.direction == "Get" else "Upload", printable(job.name),
+            printable(job.destination), "Folder" if job.entry.directory else file_size(job.entry.size),
+            job.priority_name, job.status + (f" · {job.note}" if job.note else ""), progress, rate, eta,
+            VERIFIED_TEXT.get(job.verified, job.verified))
+
+
+def status_text(manager, messages):
+    queued = sum(job.status == "Queued" for job in manager.queue)
+    latest = next((line.message for line in reversed(messages) if not line.detail), "")
+    parts = [f"{queued} queued" + {"running": "", "stopping": " (queue stops after this file)",
+                                   "stopped": " (queue stopped)"}[manager.queue_state]]
+    checking = sum(job.verified in ("Waiting", "Checking") for job in manager.queue)
+    if checking:
+        parts.append(f"{checking} to verify")
+    job = manager.active_transfer
+    if job is not None and not job.entry.directory:
+        verb = "Receiving" if job.direction == "Get" else "Sending"
+        live = [f"{verb} {printable(job.name)}: "
+                + (job.note if job.note else f"{job.percent:.0f}% of {file_size(job.entry.size)}")]
+        if job.rate is not None:
+            live.append(transfer_rate(job.rate))
+        if job.eta is not None:
+            live.append(f"{duration(job.eta)} left")
+        parts.append(", ".join(live))
+    elif latest:
+        parts.append(latest)
+    return "   ·   ".join(parts)
+
+
+def delete_prompt(entries, remote):
+    """(question, detail) for confirming a delete."""
+    folders = any(entry.directory for entry in entries)
+    if len(entries) == 1:
+        kind = "folder" if folders else "file"
+        question = f"Delete the {kind} “{printable(entries[0].name)}”?"
+    else:
+        question = f"Delete these {len(entries)} items?"
+    where = "the remote server" if remote else "this computer"
+    detail = [f"They will be deleted permanently from {where}." if len(entries) > 1
+              else f"It will be deleted permanently from {where}."]
+    if folders:
+        detail.append("Folders are deleted with everything inside them.")
+    if len(entries) > 1:
+        shown = [printable(entry.name) + ("/" if entry.directory else "") for entry in entries[:8]]
+        if len(entries) > 8:
+            shown.append(f"… and {len(entries) - 8} more")
+        detail.append("\n".join(shown))
+    return question, "\n\n".join(detail)
+
+
+def describe_bookmark(bookmark):
+    return "\n".join(filter(None, (
+        bookmark.remote_directory and f"Remote: {bookmark.remote_directory}",
+        bookmark.local_directory and f"Local: {bookmark.local_directory}")))
+
+
+def remote_path_for(target):
+    """A remote path typed in the address bar, with ~ meaning the remote home."""
+    target = str(target)
+    if target == "~":
+        return "."
+    if target.startswith("~/"):
+        return target[2:] or "."
+    return target
+
+
+# Site Manager
+
+SITE_FIELDS = (("host", "Host", "Hostname, IP address or SSH alias"),
+               ("username", "SSH username", "Use SSH config or local username"),
+               ("ssh_port", "SSH port", "Use SSH config or port 22"),
+               ("tsunami_port", "Tsunami port", "46224"),
+               ("remote_directory", "Start directory", "Remote home"))
+BOOKMARK_FIELDS = (("remote_directory", "Remote directory", "Leave the remote side where it is"),
+                   ("local_directory", "Local directory", "Leave the local side where it is"))
+SITE_RANK = {"folder": 0, "site": 1, "bookmark": 2}
+FOLDER_INFO = "A folder for organizing sites. Drag sites and folders to move them."
+ROOT_INFO = ("Choose New site to save a server, or select a site to edit it. "
+             "Drag entries to move them between folders.")
+SITE_HINT = "Add bookmarks under a site to open its folders directly."
+BOOKMARK_HINT = "Connect, or double-click the bookmark, to open these directories."
+DELETE_DETAIL = {"folder": "Everything in it is deleted too.", "site": "Its bookmarks are deleted too."}
+
+
+def site_draft(connection):
+    return {"host": connection.host, "username": connection.username,
+            "ssh_port": str(connection.ssh_port or ""), "tsunami_port": str(connection.tsunami_port),
+            # "." is the remote home, which the empty field's placeholder already says.
+            "remote_directory": "" if connection.remote_directory == "." else connection.remote_directory}
+
+
+# Palettes, as hex colours both toolkits use.
+PALETTES = {
+    "light": {"window": "#eef2f5", "text": "#213348", "brand": "#182c40", "brand_text": "#f4f8fc",
+              "brand_dim": "#d4e5f2", "strip": "#f8fafc", "header": "#e3ebf2", "title": "#233c52",
+              "path": "#f6f8fa", "status": "#39546a", "primary": "#126e71", "primary_hover": "#0e585c",
+              "primary_text": "#ffffff", "disabled": "#d5e0e4", "disabled_text": "#486071",
+              "selected": "#246b77", "base": "#ffffff", "alternate": "#f3f6f9", "button": "#f6f8fa"},
+    "dark": {"window": "#1a2129", "text": "#d6e0e9", "brand": "#0f1d2a", "brand_text": "#eef4fa",
+             "brand_dim": "#a9bfd1", "strip": "#212a33", "header": "#27323d", "title": "#cfe1ef",
+             "path": "#1e262e", "status": "#9db2c4", "primary": "#188a8d", "primary_hover": "#20a2a5",
+             "primary_text": "#ffffff", "disabled": "#2c3a43", "disabled_text": "#7f93a0",
+             "selected": "#2a7d8a", "base": "#151b22", "alternate": "#1c242c", "button": "#27323d"},
+}
+
+
+class DesktopFileManager(FileManager):
+    """Actions the GTK and Qt windows share. Each front end supplies the widgets:
+    connection_fields(), show_connection(), ask_name(), apply_folder_trees(),
+    show_verified_column() and apply_theme()."""
+
+    askpass = LAUNCHER
+
+    def connect(self):
+        try:
+            settings = Connection.from_fields(**self.connection_fields(), direct=self.direct)
+        except ValueError as error:
+            self.log(str(error))
+            return
+        self.use_server(settings)
+
+    def use_server(self, settings, site=None):
+        return self.connect_server(settings, site)
+
+    def connect_server(self, connection, site=None):
+        if not self.busy:
+            self.show_connection(connection)
+        return super().connect_server(connection, site)
+
+    def set_folder_trees(self, visible):
+        if visible != self.show_folders:
+            self.show_folders = visible
+            self.config_dirty = True
+        self.apply_folder_trees()
+
+    def cancel_operation(self, stop_queue=True):
+        # The queue button can start it again, so cancelling never starts the next file by itself.
+        super().cancel_operation(stop_queue)
+
+    def choose_verify(self, enabled):
+        self.set_verify(enabled)
+        self.show_verified_column(enabled)
+        self.save_config()
+
+    def choose_theme(self, theme):
+        self.set_gui_theme(theme)
+        self.apply_theme(theme)
+        self.save_config()
+
+    def choose_compress(self, enabled):
+        self.set_compress(enabled)
+        self.save_config()
+
+    def choose_toolkit(self, toolkit):
+        self.set_toolkit(toolkit)
+        self.save_config()
+
+    @property
+    def cancellable(self):
+        return bool(self.browse_task or self.transfer_task or self.expansions or self.verify_task)
+
+    def saved_sites(self):
+        """(sites, current site or None), or None after logging why they could not be read."""
+        try:
+            sites = self.profiles.load_tree().sites
+        except (OSError, ValueError) as error:
+            self.log(f"Could not read saved servers: {error}")
+            return None
+        return sites, next((site for site in sites if site.name == self.current_site), None)
+
+    @property
+    def connected_to_site(self):
+        return self.current_site is not None and self.managed is not None and not self.starting
+
+    def add_bookmark(self):
+        if not self.connected_to_site:
+            self.log("Connect to a site saved in the Site Manager to bookmark its directories")
+            return
+        remote = self.remote_directory
+        default = PurePosixPath(remote).name if remote not in ("", ".", "/") else "home" if remote == "." else "root"
+        name = self.ask_name("Add bookmark", "Add", default)
+        if name is None:
+            return
+        try:
+            bookmark = self.profiles.add_bookmark(self.current_site, Bookmark(name, remote, str(self.local_dir)))
+        except (OSError, ValueError) as error:
+            self.log(f"Could not add bookmark: {error}")
+            return
+        self.log(f"Bookmarked {bookmark.remote_directory} and {bookmark.local_directory} "
+                 f"as {bookmark.name} on {self.current_site}")
+
+    def navigate(self, remote, target):
+        """Open a directory typed into a pane's address bar."""
+        if not target:
+            return
+        if remote:
+            if self.managed and not self.starting:
+                self.list_remote(remote_path_for(target))
+            return
+        try:
+            self.scan_local((self.local_dir / Path(target).expanduser()).resolve())
+        except (OSError, RuntimeError) as error:
+            self.log(f"Could not open {target}: {error}")

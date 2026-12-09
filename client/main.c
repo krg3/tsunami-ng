@@ -61,6 +61,9 @@
  *========================================================================*/
 
 #include <ctype.h>        /* for the isspace() routine             */
+#include <errno.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <stdlib.h>       /* for *alloc() and free()               */
 #include <string.h>       /* for standard string routines          */
 #include <unistd.h>       /* for standard Unix system calls        */
@@ -79,12 +82,189 @@ void parse_command(command_t *command, char *buffer);
 
 
 #ifndef VSIB_REALTIME
+/* Read one NUL-terminated field from stdin. Returns its length, -1 at end of input,
+ * or -2 if it is too long or the input ends inside it. */
+static int read_field(char *buffer, size_t size)
+{
+    size_t length = 0;
+    int    c;
+
+    while ((c = getchar()) != EOF) {
+        if (c == '\0') {
+            buffer[length] = '\0';
+            return (int) length;
+        }
+        if (length + 1 >= size)
+            return -2;
+        buffer[length++] = (char) c;
+    }
+    return length == 0 ? -1 : -2;
+}
+
+
+/* The staging folder and file of the upload being received, removed if it fails,
+ * the client exits or a signal stops it, so no partial file is left behind. */
+static char stage_dir[4200], stage_file[4220];
+
+static void remove_stage(void)
+{
+    if (stage_file[0])
+        unlink(stage_file);
+    if (stage_dir[0])
+        rmdir(stage_dir);
+    stage_file[0] = stage_dir[0] = '\0';
+}
+
+static void stage_signal(int signo)
+{
+    if (stage_file[0])
+        unlink(stage_file);
+    if (stage_dir[0])
+        rmdir(stage_dir);
+    signal(signo, SIG_DFL);
+    raise(signo);
+}
+
+/* Make the folders leading to path, like mkdir -p on its parent. */
+static int make_parents(char *path)
+{
+    char *p;
+
+    for (p = path + 1; *p; ++p) {
+        if (*p != '/')
+            continue;
+        *p = '\0';
+        if (mkdir(path, 0777) && errno != EEXIST) {
+            fprintf(stderr, "Could not create folder %s: %s\n", path, strerror(errno));
+            *p = '/';
+            return -1;
+        }
+        *p = '/';
+    }
+    return 0;
+}
+
+/* For uploads: refuse an existing destination, then make a staging folder beside it
+ * so the finished file can be linked into place in one step. */
+static int prepare_stage(const char *destination)
+{
+    char        parent[4096];
+    char       *slash;
+    struct stat info;
+
+    if (!lstat(destination, &info)) {
+        fprintf(stderr, "Remote destination already exists: %s\n", destination);
+        return -1;
+    }
+    if (errno != ENOENT) {
+        fprintf(stderr, "Could not check %s: %s\n", destination, strerror(errno));
+        return -1;
+    }
+    snprintf(parent, sizeof(parent), "%s", destination);
+    if (make_parents(parent))
+        return -1;
+    slash = strrchr(parent, '/');
+    if (slash)
+        slash[1] = '\0';
+    else
+        parent[0] = '\0';
+    snprintf(stage_dir, sizeof(stage_dir), "%s.tsunami-ng.XXXXXX", parent);
+    if (!mkdtemp(stage_dir)) {
+        fprintf(stderr, "Could not create a staging folder beside %s: %s\n", destination, strerror(errno));
+        stage_dir[0] = '\0';
+        return -1;
+    }
+    snprintf(stage_file, sizeof(stage_file), "%s/download", stage_dir);
+    return 0;
+}
+
+/* Move a fully received upload into place; never replaces a file that appeared meanwhile. */
+static int install_stage(ttp_session_t *session, const char *destination)
+{
+    struct stat info;
+    int         result = -1;
+
+    if (stat(stage_file, &info))
+        fprintf(stderr, "Received file is missing: %s\n", strerror(errno));
+    else if ((u_int64_t) info.st_size != session->transfer.file_size)
+        fprintf(stderr, "Received size differs from the size the sender reported\n");
+    else if (link(stage_file, destination))
+        fprintf(stderr, "Could not move the file into place at %s: %s\n", destination, strerror(errno));
+    else
+        result = 0;
+    remove_stage();
+    return result;
+}
+
+/* Batch transfers for file managers: after connecting once, read pairs of
+ * NUL-terminated remote and local filenames from stdin and fetch each over the
+ * same session, so the connection setup is paid once rather than per file.
+ * Each file is reported on stderr as BATCH_MARKER START, DONE or FAILED with
+ * its number (counting from 0). The session may be unusable after a failed
+ * transfer, so FAILED ends the batch. REFUSED fails only its own file: a
+ * destination refused before anything is requested, or one that could not be
+ * put in place after it arrived.
+ *
+ * With install (uploads, run on the receiving side), each local name is the final
+ * destination: it must not exist, missing folders are created, and the file is
+ * received into a staging folder beside it and linked into place when complete. */
+static int run_batch(ttp_session_t *session, int install)
+{
+    char         remote[1024], local[4096];
+    unsigned int index = 0;
+    int          length;
+
+    if (install) {
+        atexit(remove_stage);
+        signal(SIGTERM, stage_signal);
+        signal(SIGHUP, stage_signal);
+        signal(SIGINT, stage_signal);
+        signal(SIGPIPE, stage_signal);
+    }
+
+    /* Keep the per-file statistics in order with the markers. */
+    fflush(stdout);
+    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+        return -1;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    while ((length = read_field(remote, sizeof(remote))) >= 0) {
+        command_t get = {3, {"get", remote, local}};
+        if (read_field(local, sizeof(local)) <= 0 || length == 0 || strpbrk(remote, "\r\n") ||
+            !strcmp(remote, "*") || !strcmp(remote, TS_DIRLIST_HACK_CMD)) {
+            fprintf(stderr, "%s FAILED %u\n", BATCH_MARKER, index);
+            return -1;
+        }
+        fprintf(stderr, "%s START %u\n", BATCH_MARKER, index);
+        if (install && prepare_stage(local)) {
+            fprintf(stderr, "%s REFUSED %u\n", BATCH_MARKER, index++);
+            continue;
+        }
+        if (install)
+            get.text[2] = stage_file;
+        if (command_get(&get, session) != 0) {
+            remove_stage();
+            fprintf(stderr, "%s FAILED %u\n", BATCH_MARKER, index);
+            return -1;
+        }
+        if (install && install_stage(session, local)) {
+            fprintf(stderr, "%s REFUSED %u\n", BATCH_MARKER, index++);
+            continue;
+        }
+        fprintf(stderr, "%s DONE %u\n", BATCH_MARKER, index);
+        ++index;
+    }
+    return length == -1 ? 0 : -1;
+}
+
+
 /* Direct argument interface for the terminal file manager. */
 static int run_file_manager_command(int argc, const char *argv[],
                                     ttp_parameter_t *parameter)
 {
     int listing = !strcmp(argv[1], "--list-files");
     int probe = !strcmp(argv[1], "--probe");
+    int install = !strcmp(argv[1], "--receive-batch");
+    int batch = install || !strcmp(argv[1], "--download-batch");
     command_t connect = {0};
     ttp_session_t *session;
     const char *secret = getenv("TSUNAMI_NG_PASSPHRASE");
@@ -92,14 +272,14 @@ static int run_file_manager_command(int argc, const char *argv[],
     long port;
     int result;
 
-    if (argc != ((listing || probe) ? 4 : 6)) {
+    if (argc != ((listing || probe || batch) ? 4 : 6)) {
         fprintf(stderr, "Expected host and port, followed by remote and local filenames for downloads.\n");
         return EXIT_FAILURE;
     }
     port = strtol(argv[3], &end, 10);
     if (*end || port < 1 || port > 65535)
         return EXIT_FAILURE;
-    if (!listing && !probe && (!argv[4][0] || strlen(argv[4]) >= 1023 ||
+    if (!listing && !probe && !batch && (!argv[4][0] || strlen(argv[4]) >= 1023 ||
                      strpbrk(argv[4], "\r\n") || !strcmp(argv[4], "*") ||
                      !strcmp(argv[4], TS_DIRLIST_HACK_CMD))) {
         fprintf(stderr, "Filename cannot be requested using the Tsunami protocol.\n");
@@ -129,6 +309,8 @@ static int run_file_manager_command(int argc, const char *argv[],
             result = -1;
     } else if (probe) {
         result = 0;
+    } else if (batch) {
+        result = run_batch(session, install);
     } else {
         command_t get = {3, {"get", argv[4], argv[5]}};
         result = command_get(&get, session);
@@ -161,7 +343,8 @@ int main(int argc, const char *argv[])
 
 #ifndef VSIB_REALTIME
     if (argc > 1 && (!strcmp(argv[1], "--list-files") || !strcmp(argv[1], "--probe") ||
-                     !strcmp(argv[1], "--download-file")))
+                     !strcmp(argv[1], "--download-file") || !strcmp(argv[1], "--download-batch") ||
+                     !strcmp(argv[1], "--receive-batch")))
         return run_file_manager_command(argc, argv, &parameter);
 #endif
 

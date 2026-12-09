@@ -90,12 +90,28 @@ Desktop and terminal file managers
 
  On a clean checkout, build the standard client and server with a C
  compiler and make. Both interfaces require Python 3.8 or newer. The
- desktop interface requires GTK 3 and PyGObject (`python3-gi` and
- `gir1.2-gtk-3.0` on Debian). The terminal interface uses curses.
+ desktop interface comes in two versions: GTK 3, which needs PyGObject
+ (`python3-gi` and `gir1.2-gtk-3.0` on Debian), and Qt 6, which needs
+ PySide6 or PyQt6 (`python3-pyside6.qtwidgets` or `python3-pyqt6`).
+ The terminal interface uses curses.
 
    make -f Makefile.tui
    ./tsunami-ng-gui        # Desktop
    ./tsunami-ng            # Terminal
+
+ The desktop launcher checks the desktop environment when it starts:
+ on KDE Plasma, LXQt and other Qt desktops it uses the Qt version, and
+ elsewhere the GTK version. If only one is installed, it uses that one.
+ To choose instead, pass --toolkit=gtk or --toolkit=qt, set
+ TSUNAMI_NG_TOOLKIT, or pick Interface in the Settings menu, which
+ applies from the next start.
+
+ Files of 10 MiB or more are compressed for the transfer when both
+ computers have zstd (preferred) or lz4 and the file shrinks to 90% of
+ its size or less: samples are tested first, compression stops early
+ if the running ratio is poor, and otherwise the original is sent.
+ Turn this off with Compress large files in the Settings menu, or Z in
+ the terminal interface.
 
  If you built the client outside the checkout, supply its path with
  the --client option. Both launchers accept the same command-line options.

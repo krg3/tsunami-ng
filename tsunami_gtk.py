@@ -1,0 +1,1441 @@
+"""GTK 3 interface of the Tsunami NG desktop file manager; tsunami-ng-gui starts it."""
+import os
+from pathlib import Path, PurePosixPath
+import signal
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
+
+from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
+                             QUEUE_BUTTON, QUEUE_COLUMNS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
+                             THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
+                             delete_prompt, describe_bookmark, queue_row, site_draft, status_text)
+from tsunami_manager import PRIORITIES, file_size, printable
+from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
+
+# Colours for each theme, which STYLE refers to by name.
+def palette_css(name):
+    return "".join(f"@define-color ts_{key} {value};\n" for key, value in PALETTES[name].items()).encode()
+
+
+STYLE = b"""
+window.tsunami { background: @ts_window; color: @ts_text; }
+.tsunami .brand { background: @ts_brand; padding: 14px 18px; }
+.tsunami .brand button { color: @ts_brand_text; }
+.tsunami .wordmark { color: @ts_brand_text; font-size: 19px; font-weight: bold; }
+.tsunami .connection-status { color: @ts_brand_dim; }
+.tsunami .connect-strip { background: @ts_strip; padding: 10px 14px; }
+.tsunami .panel-header { background: @ts_header; padding: 6px 9px; }
+.tsunami .panel-title { color: @ts_title; font-weight: bold; }
+.tsunami .path-bar { background: @ts_path; padding: 5px; }
+.tsunami .status-bar { color: @ts_status; padding: 5px 12px; }
+.tsunami .profile-list row { padding: 8px 10px; }
+.tsunami button.primary { background: @ts_primary; color: @ts_primary_text; font-weight: bold; }
+.tsunami button.primary:hover { background: @ts_primary_hover; }
+.tsunami button.primary:disabled { background: @ts_disabled; color: @ts_disabled_text; }
+.tsunami treeview.view:selected { background: @ts_selected; color: #fff; }
+"""
+
+
+class Themes:
+    """Applies the light or dark theme, following the desktop's preference for "system"."""
+
+    PORTAL = ("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+              "org.freedesktop.portal.Settings")
+
+    def __init__(self, screen):
+        self.settings = Gtk.Settings.get_for_screen(screen)
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(screen, self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # A theme like Adwaita-dark is dark whatever the app prefers, so Light needs its base theme.
+        self.desktop_theme = self.settings.get_property("gtk-theme-name") or "Adwaita"
+        self.choice = "system"
+        self.system_dark = False
+        self.portal = self.gnome = None
+        self.watch_desktop()
+
+    def watch_desktop(self):
+        try:
+            self.portal = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, None,
+                                                         *self.PORTAL, None)
+            self.system_dark = self.read_portal() == 1
+            self.portal.connect("g-signal", self.portal_signal)
+            return
+        except GLib.Error:
+            self.portal = None
+        schemas = Gio.SettingsSchemaSource.get_default()
+        schema = schemas.lookup("org.gnome.desktop.interface", True) if schemas else None
+        if schema is not None and schema.has_key("color-scheme"):
+            self.gnome = Gio.Settings.new("org.gnome.desktop.interface")
+            self.system_dark = self.gnome.get_string("color-scheme") == "prefer-dark"
+            self.gnome.connect("changed::color-scheme", lambda settings, key: self.system_changed(
+                settings.get_string(key) == "prefer-dark"))
+        else:
+            self.system_dark = self.desktop_theme.lower().endswith("-dark")
+
+    def read_portal(self):
+        arguments = GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme"))
+        try:
+            result = self.portal.call_sync("ReadOne", arguments, Gio.DBusCallFlags.NONE, 1000, None)
+        except GLib.Error:
+            # Portals before version 2 only have Read, which wraps the value once more.
+            result = self.portal.call_sync("Read", arguments, Gio.DBusCallFlags.NONE, 1000, None)
+        value = result.unpack()[0]
+        return value[0] if isinstance(value, tuple) else value
+
+    def portal_signal(self, _proxy, _sender, signal, parameters):
+        if signal == "SettingChanged":
+            namespace, key, value = parameters.unpack()
+            if (namespace, key) == ("org.freedesktop.appearance", "color-scheme"):
+                self.system_changed(value == 1)
+
+    def system_changed(self, dark):
+        self.system_dark = dark
+        if self.choice == "system":
+            self.apply(self.choice)
+
+    @property
+    def dark(self):
+        return self.choice == "dark" or (self.choice == "system" and self.system_dark)
+
+    def apply(self, choice):
+        self.choice = choice
+        dark = self.dark
+        base = self.desktop_theme[:-5] if self.desktop_theme.lower().endswith("-dark") else self.desktop_theme
+        theme = self.desktop_theme if dark or base == self.desktop_theme else base
+        if self.settings.get_property("gtk-theme-name") != theme:
+            self.settings.set_property("gtk-theme-name", theme)
+        self.settings.set_property("gtk-application-prefer-dark-theme", dark)
+        self.css.load_from_data(palette_css("dark" if dark else "light") + STYLE)
+
+
+
+def use_icon():
+    """Give every window the Tsunami NG icon, scaled for each size the desktop asks for."""
+    try:
+        image = GdkPixbuf.Pixbuf.new_from_file(str(ICON))
+    except GLib.Error:
+        Gtk.Window.set_default_icon_name("folder-remote")
+        return
+    Gtk.Window.set_default_icon_list([image.scale_simple(size, size, GdkPixbuf.InterpType.HYPER)
+                                      for size in (16, 24, 32, 48, 64, 128, 256)] + [image])
+
+
+def label(text, style=None):
+    widget = Gtk.Label(label=text, xalign=0)
+    if style:
+        widget.get_style_context().add_class(style)
+    return widget
+
+
+def button(text, action, icon=None):
+    widget = Gtk.Button(label=text)
+    if icon:
+        widget.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+        widget.set_always_show_image(True)
+    widget.connect("clicked", lambda _: action())
+    return widget
+
+
+def scrolled(child):
+    window = Gtk.ScrolledWindow()
+    window.set_shadow_type(Gtk.ShadowType.IN)
+    window.add(child)
+    return window
+
+
+def text_column(view, title, index, width=None):
+    renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+    column = Gtk.TreeViewColumn(title, renderer, text=index)
+    column.set_resizable(True)
+    if width:
+        column.set_min_width(width)
+    view.append_column(column)
+    return column
+
+
+def ask_name(parent, title, action, text="", changed_only=False):
+    """Ask for a file or folder name; returns None when cancelled."""
+    dialog = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button(action, Gtk.ResponseType.OK).get_style_context().add_class("primary")
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    body = dialog.get_content_area()
+    body.set_border_width(14)
+    body.set_spacing(8)
+    entry = Gtk.Entry(text=text, activates_default=True, width_chars=40)
+    caption = label("Name")
+    caption.set_mnemonic_widget(entry)
+    body.pack_start(caption, False, False, 0)
+    body.pack_start(entry, False, False, 0)
+    ok = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+    def update(_entry=None):
+        ok.set_sensitive(bool(entry.get_text().strip()) and not (changed_only and entry.get_text() == text))
+    entry.connect("changed", update)
+    update()
+    body.show_all()
+    entry.grab_focus()
+    # Select the name without its extension, as file managers do.
+    stem = text.rfind(".")
+    entry.select_region(0, stem if stem > 0 else -1)
+    response = dialog.run()
+    value = entry.get_text()
+    dialog.destroy()
+    return value if response == Gtk.ResponseType.OK else None
+
+
+def select_for_menu(view, event):
+    """Right-click selection: keep a selection that includes the clicked row, else select just it."""
+    view.grab_focus()
+    selection = view.get_selection()
+    hit = view.get_path_at_pos(int(event.x), int(event.y))
+    if hit is None:
+        selection.unselect_all()
+    elif not selection.path_is_selected(hit[0]):
+        selection.unselect_all()
+        selection.select_path(hit[0])
+        view.set_cursor(hit[0], None, False)
+
+
+def popup(menu, widget, event):
+    menu.attach_to_widget(widget)
+    menu.show_all()
+    if event is None:
+        menu.popup_at_widget(widget, Gdk.Gravity.CENTER, Gdk.Gravity.NORTH_WEST, None)
+    else:
+        menu.popup_at_pointer(event)
+
+
+def confirm_delete(parent, entries, remote):
+    """Ask before deleting; returns True to go ahead."""
+    question, detail = delete_prompt(entries, remote)
+    dialog = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.WARNING,
+                               buttons=Gtk.ButtonsType.NONE, text=question)
+    dialog.format_secondary_text(detail)
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Delete", Gtk.ResponseType.OK).get_style_context().add_class("destructive-action")
+    dialog.set_default_response(Gtk.ResponseType.CANCEL)
+    response = dialog.run()
+    dialog.destroy()
+    return response == Gtk.ResponseType.OK
+
+
+class SitePane:
+    def __init__(self, manager, remote):
+        self.manager, self.remote = manager, remote
+        self.shared_files = remote and manager.direct
+        self.entries = None
+        self.current_path = None
+        self.paths = {}
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        title = Gtk.Box(spacing=8)
+        title.get_style_context().add_class("panel-header")
+        title.pack_start(label("Remote site" if remote else "Local site", "panel-title"), True, True, 0)
+        self.transfer = button("Download" if remote else "Upload", self.copy,
+                               "go-down-symbolic" if remote else "go-up-symbolic")
+        self.transfer.set_sensitive(False)
+        title.pack_end(self.transfer, False, False, 0)
+        self.widget.pack_start(title, False, False, 0)
+
+        self.path = None
+        if not self.shared_files:
+            path_bar = Gtk.Box(spacing=5)
+            path_bar.get_style_context().add_class("path-bar")
+            self.up = button("Up", self.parent, "go-up-symbolic")
+            self.path = Gtk.Entry()
+            self.path.set_placeholder_text("Connect to browse remote files" if remote else "Local directory")
+            self.path.connect("activate", lambda entry: self.navigate(entry.get_text()))
+            path_bar.pack_start(self.up, False, False, 0)
+            path_bar.pack_start(self.path, True, True, 0)
+            self.widget.pack_start(path_bar, False, False, 0)
+
+        files = Gtk.ListStore(str, str, str, str, object, GObject.TYPE_UINT64)
+        self.files = Gtk.TreeView(model=files, enable_search=True, search_column=1)
+        self.icon_column(self.files, "Name", 0, 1).set_sort_column_id(1)
+        text_column(self.files, "Size", 2, 88).set_sort_column_id(5)
+        text_column(self.files, "Type", 3, 80).set_sort_column_id(3)
+        self.files.set_tooltip_column(1)
+        selection = self.files.get_selection()
+        selection.set_mode(Gtk.SelectionMode.MULTIPLE)
+        selection.connect("changed", lambda _: self.update_controls())
+        self.files.connect("row-activated", self.open_file)
+        self.files.connect("button-press-event", self.button_press)
+        self.files.connect("popup-menu", lambda _: self.context_menu(None))
+        self.files.connect("key-press-event", self.key_press)
+        self.menu = None
+        file_area = scrolled(self.files)
+        file_area.set_min_content_height(115)
+
+        if self.shared_files:
+            self.widget.pack_start(file_area, True, True, 0)
+        else:
+            self.folders = Gtk.TreeView(model=Gtk.TreeStore(str, str), headers_visible=False)
+            self.icon_column(self.folders, "", 0, 1)
+            self.folders.connect("row-activated", self.open_folder)
+            folder_area = scrolled(self.folders)
+            folder_area.set_min_content_height(84)
+            split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, wide_handle=True)
+            split.pack1(folder_area, resize=False, shrink=False)
+            split.pack2(file_area, resize=True, shrink=False)
+            split.set_position(120)
+            self.widget.pack_start(split, True, True, 0)
+        self.folder_area = None if self.shared_files else folder_area
+        self.update_controls()
+
+    def set_folders_visible(self, visible):
+        if self.folder_area is not None:
+            self.folder_area.set_visible(visible)
+
+    @staticmethod
+    def icon_column(view, title, icon_index, name_index):
+        column = Gtk.TreeViewColumn(title)
+        icon = Gtk.CellRendererPixbuf(xpad=5)
+        name = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+        column.pack_start(icon, False)
+        column.add_attribute(icon, "icon-name", icon_index)
+        column.pack_start(name, True)
+        column.add_attribute(name, "text", name_index)
+        column.set_expand(True)
+        view.append_column(column)
+        return column
+
+    def selected(self):
+        model, paths = self.files.get_selection().get_selected_rows()
+        return [model[path][4] for path in paths]
+
+    def update_controls(self):
+        manager = self.manager
+        connected = manager.managed is not None and not manager.starting
+        nav = not self.remote or (connected and not manager.browse_task)
+        if self.path is not None:
+            self.path.set_sensitive(nav)
+            self.up.set_sensitive(nav and self.current_path is not None
+                                  and self.current_path.parent != self.current_path)
+        can_copy = connected or (self.remote and manager.direct)
+        # Folders on a shared-file server cannot be walked, so only files are offered there.
+        self.transfer.set_sensitive(can_copy and any(
+            item.name != ".." and not (item.directory and manager.direct) for item in self.selected()))
+
+    def show(self, entries, path):
+        if self.entries is not entries or self.current_path != path:
+            same_directory = path == self.current_path
+            selected = {entry.name for entry in self.selected()} if same_directory else set()
+            # Keep unsent edits in the address field while the same listing refreshes.
+            if self.path is not None and (not same_directory or self.entries is None):
+                self.path.set_text(printable(path) if path is not None else "")
+            self.entries, self.current_path = entries, path
+            files = self.files.get_model()
+            files.clear()
+            for entry in entries:
+                icon = "folder-symbolic" if entry.directory else "text-x-generic-symbolic"
+                row = files.append((icon, printable(entry.name), "" if entry.directory else file_size(entry.size),
+                                    "Folder" if entry.directory else "File", entry, entry.size))
+                if entry.name in selected:
+                    self.files.get_selection().select_iter(row)
+            if not self.shared_files:
+                self.show_folders(path, entries)
+        self.update_controls()
+
+    def show_folders(self, path, entries):
+        model = self.folders.get_model()
+        model.clear()
+        self.paths.clear()
+        if path is None:
+            return
+        node = None
+        for directory in [*reversed(path.parents), path]:
+            node = model.append(node, ("folder-symbolic", printable(directory.name or directory)))
+            self.paths[model.get_path(node).to_string()] = directory
+        current = model.get_path(node)
+        for entry in entries:
+            if entry.directory and entry.name != "..":
+                child = model.append(node, ("folder-symbolic", printable(entry.name)))
+                self.paths[model.get_path(child).to_string()] = path / entry.name
+        self.folders.expand_to_path(current)
+        self.folders.get_selection().select_path(current)
+        self.folders.scroll_to_cell(current, None, False, 0, 0)
+
+    def parent(self):
+        if self.current_path is not None:
+            self.navigate(self.current_path.parent)
+
+    def navigate(self, target):
+        self.manager.navigate(self.remote, target)
+
+    def open_folder(self, _view, path, _column):
+        self.navigate(self.paths[path.to_string()])
+
+    def open_file(self, view, path, _column):
+        entry = view.get_model()[path][4]
+        if entry.directory:
+            self.manager.open_directory(self.remote, entry)
+        else:
+            self.manager.enqueue(self.remote, entry)
+
+    def button_press(self, view, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
+            return False
+        select_for_menu(view, event)
+        self.context_menu(event)
+        return True
+
+    def key_press(self, _view, event):
+        if event.keyval == Gdk.KEY_F2:
+            self.rename()
+            return True
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            self.delete()
+            return True
+        return False
+
+    def deletable(self):
+        entries = [entry for entry in self.selected() if entry.name != ".."]
+        return entries if self.manager.can_change(self.remote) else []
+
+    def renamable(self):
+        selected = self.selected()
+        return (selected[0] if self.manager.can_change(self.remote) and len(selected) == 1
+                and selected[0].name != ".." else None)
+
+    def context_menu(self, event):
+        menu = Gtk.Menu()
+        items = (("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.get_sensitive()),
+                 ("Rename…", self.rename, self.renamable() is not None),
+                 ("Delete…", self.delete, bool(self.deletable())),
+                 None,
+                 ("New folder…", self.make_directory, self.manager.can_change(self.remote)))
+        for item in items:
+            if item is None:
+                menu.append(Gtk.SeparatorMenuItem())
+                continue
+            text, action, enabled = item
+            widget = Gtk.MenuItem(label=text)
+            widget.set_sensitive(enabled)
+            widget.connect("activate", lambda _, action=action: action())
+            menu.append(widget)
+        self.menu = menu  # Keep a reference while the menu is open.
+        popup(menu, self.files, event)
+        return True
+
+    def rename(self):
+        entry = self.renamable()
+        if entry is None:
+            return
+        name = ask_name(self.manager.window, "Rename", "Rename", entry.name, changed_only=True)
+        if name is not None:
+            self.manager.rename(self.remote, entry, name)
+
+    def delete(self):
+        entries = self.deletable()
+        if entries and confirm_delete(self.manager.window, entries, self.remote):
+            self.manager.delete(self.remote, entries)
+
+    def make_directory(self):
+        if not self.manager.can_change(self.remote):
+            return
+        name = ask_name(self.manager.window, "New folder", "Create")
+        if name is not None:
+            self.manager.make_directory(self.remote, name)
+
+    def copy(self):
+        for entry in self.selected():
+            if entry.name != "..":
+                self.manager.enqueue(self.remote, entry)
+
+
+class SiteManager:
+    """A tree of folders, sites and bookmarks. Changes are kept in the tree until
+    OK or Connect saves them all at once; Cancel discards them."""
+
+    CONNECT = 1
+    ICON, NAME, KIND, DATA = range(4)
+    ICONS = {"root": "user-bookmarks-symbolic", "folder": "folder-symbolic",
+             "site": "network-server-symbolic", "bookmark": "bookmark-new-symbolic"}
+    RANK = SITE_RANK
+    SITE_FIELDS = SITE_FIELDS
+    DRAG = [Gtk.TargetEntry.new("tsunami-ng-site-row", Gtk.TargetFlags.SAME_WIDGET, 0)]
+
+    def __init__(self, manager, select_site=None):
+        self.manager = manager
+        self.loading = False
+        self.dialog = Gtk.Dialog(title="Site Manager", transient_for=manager.window, modal=True)
+        self.dialog.get_style_context().add_class("tsunami")
+        self.dialog.set_default_size(900, 520)
+        self.connect_button = self.dialog.add_button("Connect", self.CONNECT)
+        self.dialog.add_button("OK", Gtk.ResponseType.OK)
+        self.dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        self.dialog.set_default_response(Gtk.ResponseType.OK)
+
+        body = self.dialog.get_content_area()
+        body.set_border_width(12)
+        body.set_spacing(10)
+        columns = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True)
+        body.pack_start(columns, True, True, 0)
+
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_end=6)
+        left.pack_start(label("Select entry:"), False, False, 0)
+        self.store = Gtk.TreeStore(str, str, str, object)
+        self.tree = Gtk.TreeView(model=self.store, headers_visible=False, enable_search=True,
+                                 search_column=self.NAME)
+        column = Gtk.TreeViewColumn()
+        icon = Gtk.CellRendererPixbuf(xpad=4)
+        self.name_cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+        self.name_cell.connect("edited", self.renamed)
+        column.pack_start(icon, False)
+        column.add_attribute(icon, "icon-name", self.ICON)
+        column.pack_start(self.name_cell, True)
+        column.add_attribute(self.name_cell, "text", self.NAME)
+        self.tree.append_column(column)
+        self.name_column = column
+        self.tree.get_selection().connect("changed", lambda _: self.show_selected())
+        self.tree.connect("row-activated", lambda *_: self.dialog.response(self.CONNECT))
+        self.tree.connect("key-press-event", self.key_press)
+        self.tree.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, self.DRAG, Gdk.DragAction.MOVE)
+        self.tree.enable_model_drag_dest(self.DRAG, Gdk.DragAction.MOVE)
+        self.tree.connect("drag-data-get", self.drag_get)
+        self.tree.connect("drag-data-received", self.drag_received)
+        tree_area = scrolled(self.tree)
+        tree_area.set_size_request(280, 260)
+        left.pack_start(tree_area, True, True, 0)
+        actions = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True,
+                           halign=Gtk.Align.CENTER)
+        self.buttons = {}
+        for index, (key, text, action) in enumerate((
+                ("site", "New site", self.new_site), ("folder", "New folder", self.new_folder),
+                ("bookmark", "New bookmark", self.new_bookmark), ("rename", "Rename", self.rename),
+                ("delete", "Delete", self.delete), ("duplicate", "Duplicate", self.duplicate))):
+            self.buttons[key] = button(text, action)
+            actions.attach(self.buttons[key], index % 2, index // 2, 1, 1)
+        left.pack_start(actions, False, False, 0)
+        columns.pack1(left, resize=False, shrink=False)
+
+        self.pages = Gtk.Stack(margin_start=6)
+        self.pages.add_named(self.info_page(), "info")
+        self.pages.add_named(self.site_page(), "site")
+        self.pages.add_named(self.bookmark_page(), "bookmark")
+        # A Stack only switches to pages that are shown, and the first selection comes before run().
+        self.pages.show_all()
+        columns.pack2(self.pages, resize=True, shrink=False)
+
+        self.message = label("")
+        self.message.set_line_wrap(True)
+        body.pack_end(self.message, False, False, 0)
+
+        self.revision = None
+        try:
+            tree, self.revision = manager.profiles.read()
+        except (OSError, ValueError) as error:
+            tree = SiteTree()
+            self.message.set_text(f"{error}. Saving will replace the saved servers.")
+            self.revision = False
+        self.root = self.store.append(None, (self.ICONS["root"], "My Sites", "root", None))
+        folders = {"": self.root}
+        for path in tree.folders:
+            self.folder_row(path, folders)
+        selected = self.root
+        for site in tree.sites:
+            row = self.insert(self.folder_row(site.folder, folders), "site", site.name,
+                              self.site_draft(site.connection))
+            for bookmark in site.bookmarks:
+                self.insert(row, "bookmark", bookmark.name, {"remote_directory": bookmark.remote_directory,
+                                                             "local_directory": bookmark.local_directory})
+            if site.name == (select_site or manager.current_site):
+                selected = row
+        self.tree.expand_all()
+        self.select(selected)
+
+    # Pages of the editor on the right
+
+    def info_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.START)
+        self.info_title = label("", "panel-title")
+        self.info_text = label("")
+        self.info_text.set_line_wrap(True)
+        page.pack_start(self.info_title, False, False, 0)
+        page.pack_start(self.info_text, False, False, 0)
+        return page
+
+    def site_page(self):
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8, valign=Gtk.Align.START)
+        self.site_title = label("", "panel-title")
+        grid.attach(self.site_title, 0, 0, 2, 1)
+        self.site_fields = {}
+        for row, (key, title, placeholder) in enumerate(self.SITE_FIELDS, 1):
+            caption, entry = label(title), Gtk.Entry(hexpand=True, placeholder_text=placeholder)
+            caption.set_mnemonic_widget(entry)
+            entry.connect("changed", self.field_changed, key)
+            entry.connect("activate", lambda _: self.dialog.response(self.CONNECT))
+            grid.attach(caption, 0, row, 1, 1)
+            grid.attach(entry, 1, row, 1, 1)
+            self.site_fields[key] = entry
+        hint = label(SITE_HINT)
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("dim-label")
+        grid.attach(hint, 0, len(self.SITE_FIELDS) + 1, 2, 1)
+        return grid
+
+    def bookmark_page(self):
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8, valign=Gtk.Align.START)
+        self.bookmark_title = label("", "panel-title")
+        grid.attach(self.bookmark_title, 0, 0, 3, 1)
+        self.bookmark_fields = {}
+        for row, (key, title, placeholder) in enumerate(BOOKMARK_FIELDS, 1):
+            caption, entry = label(title), Gtk.Entry(hexpand=True, placeholder_text=placeholder)
+            caption.set_mnemonic_widget(entry)
+            entry.connect("changed", self.field_changed, key)
+            entry.connect("activate", lambda _: self.dialog.response(self.CONNECT))
+            grid.attach(caption, 0, row, 1, 1)
+            grid.attach(entry, 1, row, 1, 1)
+            self.bookmark_fields[key] = entry
+        grid.attach(button("Browse…", self.browse_local), 2, 2, 1, 1)
+        self.current_button = button("Use current directories", self.use_current)
+        self.current_button.set_halign(Gtk.Align.START)
+        grid.attach(self.current_button, 1, 3, 1, 1)
+        hint = label(BOOKMARK_HINT)
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("dim-label")
+        grid.attach(hint, 0, 4, 3, 1)
+        return grid
+
+    # Tree helpers
+
+    site_draft = staticmethod(site_draft)
+
+    def kind(self, row):
+        return self.store[row][self.KIND]
+
+    def children(self, row):
+        child = self.store.iter_children(row)
+        while child is not None:
+            yield child
+            child = self.store.iter_next(child)
+
+    def folder_row(self, path, folders):
+        if path not in folders:
+            parent, _, name = path.rpartition("/")
+            folders[path] = self.insert(self.folder_row(parent, folders), "folder", name, None)
+        return folders[path]
+
+    def insert(self, parent, kind, name, data):
+        """Insert a row among its siblings: folders, then sites, then bookmarks, each by name."""
+        key = (self.RANK[kind], name.casefold(), name)
+        position = 0
+        for position, child in enumerate(self.children(parent)):
+            values = self.store[child]
+            if (self.RANK[values[self.KIND]], values[self.NAME].casefold(), values[self.NAME]) > key:
+                break
+        else:
+            position = self.store.iter_n_children(parent)
+        return self.store.insert(parent, position, (self.ICONS[kind], name, kind, data))
+
+    def move(self, row, parent, name=None):
+        """Move a row and everything under it to parent (renaming it if name is given)."""
+        values = list(self.store[row])
+        expanded = self.tree.row_expanded(self.store.get_path(row))
+        new = self.insert(parent, values[self.KIND], values[self.NAME] if name is None else name,
+                          values[self.DATA])
+        for child in list(self.children(row)):
+            self.move(child, new)
+        self.store.remove(row)
+        if expanded or values[self.KIND] == "site":
+            self.tree.expand_row(self.store.get_path(new), False)
+        return new
+
+    def selected(self):
+        model, row = self.tree.get_selection().get_selected()
+        return row
+
+    def select(self, row):
+        path = self.store.get_path(row)
+        self.tree.expand_to_path(path)
+        self.tree.get_selection().select_path(path)
+        self.tree.scroll_to_cell(path, None, False, 0, 0)
+
+    def folder_of(self, row):
+        """The folder (or root) a new site or folder goes in, given the selected row."""
+        while self.kind(row) not in ("root", "folder"):
+            row = self.store.iter_parent(row)
+        return row
+
+    def site_of(self, row):
+        if row is not None and self.kind(row) == "bookmark":
+            row = self.store.iter_parent(row)
+        return row if row is not None and self.kind(row) == "site" else None
+
+    def folder_path(self, row):
+        names = []
+        while self.kind(row) == "folder":
+            names.append(self.store[row][self.NAME])
+            row = self.store.iter_parent(row)
+        return "/".join(reversed(names))
+
+    def all_rows(self, row=None):
+        for child in self.children(row):
+            yield child
+            yield from self.all_rows(child)
+
+    def name_taken(self, kind, name, parent, ignore=None):
+        """Sites need names unique everywhere; folders and bookmarks only among their siblings."""
+        rows = self.all_rows() if kind == "site" else self.children(parent)
+        return any(self.kind(row) == kind and self.store[row][self.NAME] == name
+                   and (ignore is None or self.store.get_path(row) != self.store.get_path(ignore))
+                   for row in rows)
+
+    def unique_name(self, kind, base, parent):
+        name, number = base, 2
+        while self.name_taken(kind, name, parent):
+            name, number = f"{base} {number}", number + 1
+        return name
+
+    # Showing and editing the selected entry
+
+    def show_selected(self):
+        row = self.selected()
+        kind = self.kind(row) if row is not None else None
+        site = self.site_of(row)
+        self.buttons["site"].set_sensitive(row is not None)
+        self.buttons["folder"].set_sensitive(row is not None)
+        self.buttons["bookmark"].set_sensitive(site is not None)
+        for key in ("rename", "delete"):
+            self.buttons[key].set_sensitive(kind in ("folder", "site", "bookmark"))
+        self.buttons["duplicate"].set_sensitive(kind in ("site", "bookmark"))
+        self.connect_button.set_sensitive(site is not None)
+        self.loading = True
+        try:
+            if kind == "site":
+                self.site_title.set_text(self.store[row][self.NAME])
+                for key, entry in self.site_fields.items():
+                    entry.set_text(self.store[row][self.DATA][key])
+                self.pages.set_visible_child_name("site")
+            elif kind == "bookmark":
+                self.bookmark_title.set_text(f"{self.store[site][self.NAME]} › {self.store[row][self.NAME]}")
+                for key, entry in self.bookmark_fields.items():
+                    entry.set_text(self.store[row][self.DATA][key])
+                self.current_button.set_sensitive(self.connected_to(site))
+                self.current_button.set_tooltip_text(
+                    None if self.connected_to(site) else "Connect to this site to use its current directories")
+                self.pages.set_visible_child_name("bookmark")
+            else:
+                if kind == "folder":
+                    self.info_title.set_text(self.store[row][self.NAME])
+                    self.info_text.set_text(FOLDER_INFO)
+                else:
+                    self.info_title.set_text("My Sites")
+                    self.info_text.set_text(ROOT_INFO)
+                self.pages.set_visible_child_name("info")
+        finally:
+            self.loading = False
+
+    def field_changed(self, entry, key):
+        row = self.selected()
+        if not self.loading and row is not None and self.store[row][self.DATA] is not None:
+            self.store[row][self.DATA][key] = entry.get_text()
+            self.message.set_text("")
+
+    def connected_to(self, site):
+        manager = self.manager
+        return (manager.managed is not None and not manager.starting
+                and manager.current_site == self.store[site][self.NAME])
+
+    def use_current(self):
+        self.bookmark_fields["remote_directory"].set_text(self.manager.remote_directory)
+        self.bookmark_fields["local_directory"].set_text(str(self.manager.local_dir))
+
+    def browse_local(self):
+        chooser = Gtk.FileChooserDialog(title="Local directory", transient_for=self.dialog,
+                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
+        chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.OK)
+        current = self.bookmark_fields["local_directory"].get_text().strip()
+        chooser.set_current_folder(str(Path(current).expanduser()) if current and Path(current).expanduser().is_dir()
+                                   else str(self.manager.local_dir))
+        if chooser.run() == Gtk.ResponseType.OK:
+            self.bookmark_fields["local_directory"].set_text(chooser.get_filename())
+        chooser.destroy()
+
+    # Buttons
+
+    def new_site(self):
+        row = self.selected()
+        if row is None:
+            return
+        parent = self.folder_of(row)
+        draft = self.site_draft(Connection("", tsunami_port=self.manager.port))
+        draft.update({key: value for key, value in self.manager.connection_fields().items() if key in draft})
+        self.start_rename(self.insert(parent, "site", self.unique_name("site", "New site", parent), draft))
+
+    def new_folder(self):
+        row = self.selected()
+        if row is None:
+            return
+        parent = self.folder_of(row)
+        self.start_rename(self.insert(parent, "folder", self.unique_name("folder", "New folder", parent), None))
+
+    def new_bookmark(self):
+        site = self.site_of(self.selected())
+        if site is None:
+            return
+        connected = self.connected_to(site)
+        remote = self.manager.remote_directory if connected else ""
+        base = PurePosixPath(remote).name if remote not in ("", ".") else "New bookmark"
+        draft = {"remote_directory": remote, "local_directory": str(self.manager.local_dir) if connected else ""}
+        self.tree.expand_row(self.store.get_path(site), False)
+        self.start_rename(self.insert(site, "bookmark", self.unique_name("bookmark", base, site), draft))
+
+    def duplicate(self):
+        row = self.selected()
+        if row is None or self.kind(row) not in ("site", "bookmark"):
+            return
+        values = self.store[row]
+        parent = self.store.iter_parent(row)
+        name = self.unique_name(values[self.KIND], f"{values[self.NAME]} (copy)", parent)
+        copy = self.insert(parent, values[self.KIND], name, dict(values[self.DATA]))
+        for child in self.children(row):
+            self.insert(copy, "bookmark", self.store[child][self.NAME], dict(self.store[child][self.DATA]))
+        self.tree.expand_row(self.store.get_path(copy), False)
+        self.start_rename(copy)
+
+    def start_rename(self, row):
+        self.select(row)
+        self.name_cell.set_property("editable", True)
+        self.tree.set_cursor_on_cell(self.store.get_path(row), self.name_column, self.name_cell, True)
+        self.name_cell.set_property("editable", False)
+
+    def rename(self):
+        row = self.selected()
+        if row is not None and self.kind(row) != "root":
+            self.start_rename(row)
+
+    def renamed(self, _cell, path, text):
+        row = self.store.get_iter(path)
+        kind, old = self.kind(row), self.store[row][self.NAME]
+        try:
+            name = check_name(text, kind)
+        except ValueError as error:
+            self.message.set_text(str(error))
+            return
+        if name == old:
+            return
+        if self.name_taken(kind, name, self.store.iter_parent(row), ignore=row):
+            self.message.set_text(f"There is already a {kind} named {name!r}"
+                                  + ("" if kind == "site" else " here"))
+            return
+        self.select(self.move(row, self.store.iter_parent(row), name))
+        self.message.set_text("")
+
+    def delete(self):
+        row = self.selected()
+        if row is None or self.kind(row) == "root":
+            return
+        kind, name = self.kind(row), self.store[row][self.NAME]
+        contents = self.store.iter_n_children(row)
+        detail = DELETE_DETAIL.get(kind) if contents else None
+        confirm = Gtk.MessageDialog(transient_for=self.dialog, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                    buttons=Gtk.ButtonsType.NONE, text=f"Delete the {kind} “{name}”?")
+        if detail:
+            confirm.format_secondary_text(detail)
+        confirm.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        confirm.add_button("Delete", Gtk.ResponseType.OK).get_style_context().add_class("destructive-action")
+        confirm.set_default_response(Gtk.ResponseType.CANCEL)
+        response = confirm.run()
+        confirm.destroy()
+        if response == Gtk.ResponseType.OK:
+            parent = self.store.iter_parent(row)
+            self.store.remove(row)
+            self.select(parent)
+
+    def key_press(self, _view, event):
+        if event.keyval == Gdk.KEY_F2:
+            self.rename()
+        elif event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            self.delete()
+        else:
+            return False
+        return True
+
+    # Drag and drop: sites and folders go into folders, bookmarks into sites
+
+    def drag_get(self, _view, _context, data, _info, _time):
+        row = self.selected()
+        if row is not None and self.kind(row) != "root":
+            data.set(data.get_target(), 8, self.store.get_path(row).to_string().encode())
+
+    def drag_received(self, view, context, x, y, data, _info, time):
+        view.stop_emission_by_name("drag-data-received")
+        moved = False
+        try:
+            source = self.store.get_iter_from_string(data.get_data().decode())
+            target = self.drop_target(source, view.get_dest_row_at_pos(x, y))
+            if target is not None:
+                self.select(self.move(source, target))
+                moved = True
+        except (ValueError, UnicodeDecodeError):
+            pass
+        Gtk.drag_finish(context, moved, False, time)
+
+    def drop_target(self, source, destination):
+        """The row a dragged row would move into, or None if it cannot go there."""
+        kind = self.kind(source)
+        if destination is None:
+            target, position = self.root, Gtk.TreeViewDropPosition.INTO_OR_AFTER
+        else:
+            target, position = self.store.get_iter(destination[0]), destination[1]
+        if kind == "bookmark":
+            target = self.site_of(target)
+        else:
+            beside = position in (Gtk.TreeViewDropPosition.BEFORE, Gtk.TreeViewDropPosition.AFTER)
+            if self.kind(target) == "folder" and beside:
+                target = self.store.iter_parent(target)
+            target = self.folder_of(target)
+        if target is None:
+            return None
+        source_path, target_path = self.store.get_path(source), self.store.get_path(target)
+        parent = self.store.iter_parent(source)
+        if self.store.get_path(parent) == target_path:
+            return None
+        if kind == "folder" and (target_path == source_path or target_path.is_descendant(source_path)):
+            return None
+        name = self.store[source][self.NAME]
+        if kind != "site" and self.name_taken(kind, name, target):
+            self.message.set_text(f"There is already a {kind} named {name!r} there")
+            return None
+        return target
+
+    # Saving
+
+    def collect(self):
+        """Build the SiteTree from the rows; on error, select the row at fault and raise ValueError."""
+        tree = SiteTree()
+        for row in self.all_rows(self.root):
+            kind = self.kind(row)
+            if kind == "folder":
+                tree.folders.append(self.folder_path(row))
+            elif kind == "site":
+                name = self.store[row][self.NAME]
+                try:
+                    connection = Connection.from_fields(**self.store[row][self.DATA])
+                except ValueError as error:
+                    self.select(row)
+                    raise ValueError(f"Site {name!r}: {error}") from error
+                bookmarks = []
+                for child in self.children(row):
+                    bookmark = Bookmark(self.store[child][self.NAME], **self.store[child][self.DATA])
+                    try:
+                        bookmarks.append(bookmark.checked())
+                    except ValueError:
+                        self.select(child)
+                        raise
+                tree.sites.append(Site(name, connection, self.folder_path(self.store.iter_parent(row)),
+                                       bookmarks))
+        return tree
+
+    def save(self):
+        try:
+            tree = self.manager.profiles.write(self.collect(), self.revision)
+        except (OSError, ValueError) as error:
+            self.message.set_text(str(error))
+            return None
+        self.revision = self.manager.profiles.read()[1]
+        return tree
+
+    def run(self):
+        try:
+            self.dialog.show_all()
+            while True:
+                response = self.dialog.run()
+                if response not in (self.CONNECT, Gtk.ResponseType.OK):
+                    return
+                row = self.selected()
+                site_row = self.site_of(row) if response == self.CONNECT else None
+                if response == self.CONNECT and site_row is None:
+                    continue
+                if response == self.CONNECT and self.manager.busy:
+                    self.message.set_text("Wait for transfers and browsing to finish before connecting")
+                    continue
+                tree = self.save()
+                if tree is None:
+                    continue
+                if response == self.CONNECT:
+                    site = tree.site(self.store[site_row][self.NAME])
+                    if self.kind(row) == "bookmark":
+                        bookmark = next(item for item in site.bookmarks if item.name == self.store[row][self.NAME])
+                        self.manager.open_bookmark(site, bookmark)
+                    else:
+                        self.manager.use_server(site.connection, site.name)
+                return
+        finally:
+            self.dialog.destroy()
+
+
+class DesktopManager(DesktopFileManager):
+    def __init__(self, *options):
+        super().__init__(*options)
+        self.window = Gtk.Window(title="Tsunami NG")
+        self.window.set_default_size(1120, 790)
+        self.window.set_size_request(720, 590)
+        self.window.get_style_context().add_class("tsunami")
+        self.window.connect("delete-event", self.quit)
+        self.window.connect("key-press-event", self.keypress)
+        self.themes = Themes(self.window.get_screen())
+        self.themes.apply(self.gui_theme)
+        self.wake_pending = False
+        self.messages_shown = None
+        self.jobs_shown = None
+        self.closing = False
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.window.add(body)
+        brand = Gtk.Box(spacing=12)
+        brand.get_style_context().add_class("brand")
+        brand.pack_start(label("Tsunami NG", "wordmark"), False, False, 0)
+        self.connection = label("", "connection-status")
+        self.connection.set_ellipsize(Pango.EllipsizeMode.END)
+        brand.pack_end(self.settings_menu(), False, False, 0)
+        brand.pack_end(self.connection, True, True, 0)
+        self.connection.set_xalign(1)
+        body.pack_start(brand, False, False, 0)
+        body.pack_start(self.connection_strip(), False, False, 0)
+
+        self.local_view, self.remote_view = SitePane(self, False), SitePane(self, True)
+        panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True)
+        panes.pack1(self.local_view.widget, resize=True, shrink=False)
+        panes.pack2(self.remote_view.widget, resize=True, shrink=False)
+        self.browser_split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, wide_handle=True)
+        self.browser_split.pack1(panes, resize=True, shrink=False)
+        self.browser_split.pack2(self.transfer_panel(), resize=False, shrink=False)
+        body.pack_start(self.browser_split, True, True, 0)
+
+        self.status = label("", "status-bar")
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        body.pack_start(self.status, False, False, 0)
+        self.window.show_all()
+        self.apply_folder_trees()
+        panes.set_position(self.window.get_allocated_width() // 2)
+        self.browser_split.set_position(496)
+
+    def settings_menu(self):
+        menu = Gtk.Menu()
+        heading = Gtk.MenuItem(label="Theme")
+        heading.set_sensitive(False)
+        menu.append(heading)
+        group = None
+        for theme, text in THEME_CHOICES:
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(group, text)
+            group = group or item
+            item.set_active(theme == self.gui_theme)
+            item.connect("toggled", lambda item, theme=theme: item.get_active() and self.choose_theme(theme))
+            menu.append(item)
+        menu.append(Gtk.SeparatorMenuItem())
+        heading = Gtk.MenuItem(label="Interface (from next start)")
+        heading.set_sensitive(False)
+        menu.append(heading)
+        group = None
+        for toolkit, text in TOOLKIT_CHOICES:
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(group, text)
+            group = group or item
+            item.set_active(toolkit == self.toolkit)
+            item.connect("toggled", lambda item, toolkit=toolkit: item.get_active() and self.choose_toolkit(toolkit))
+            menu.append(item)
+        menu.append(Gtk.SeparatorMenuItem())
+        verify = Gtk.CheckMenuItem(label="Verify files after transfer", active=self.verify)
+        verify.set_tooltip_text("Compare the SHA-256 of both copies once each file arrives")
+        verify.connect("toggled", lambda item: self.choose_verify(item.get_active()))
+        menu.append(verify)
+        compress = Gtk.CheckMenuItem(label="Compress large files", active=self.compress)
+        compress.set_tooltip_text("Files of 10 MiB or more are sent compressed with zstd or lz4 when both "
+                                  "computers have it and it makes them smaller")
+        compress.connect("toggled", lambda item: self.choose_compress(item.get_active()))
+        menu.append(compress)
+        menu.show_all()
+        settings = Gtk.MenuButton(popup=menu, relief=Gtk.ReliefStyle.NONE, valign=Gtk.Align.CENTER)
+        settings.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
+        settings.set_tooltip_text("Settings")
+        return settings
+
+    def show_verified_column(self, visible):
+        self.verified_column.set_visible(visible)
+
+    def apply_theme(self, theme):
+        self.themes.apply(theme)
+
+    def ask_name(self, title, action, text="", changed_only=False):
+        return ask_name(self.window, title, action, text, changed_only)
+
+    def connection_strip(self):
+        strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        strip.get_style_context().add_class("connect-strip")
+        connection = Gtk.Box(spacing=9)
+        actions = Gtk.Box(spacing=9)
+        strip.pack_start(connection, False, False, 0)
+        self.target_field = Gtk.Entry(text=self.host)
+        self.target_field.set_placeholder_text("Hostname or IP address" if self.direct else "Hostname, IP address or SSH alias")
+        self.port_field = Gtk.Entry(text=str(self.port), width_chars=6, max_length=5)
+        fields = [("Server host" if self.direct else "Host", self.target_field, True)]
+        self.start_field = None
+        if not self.direct:
+            self.user_field = Gtk.Entry(text=self.username, width_chars=12, placeholder_text="SSH default")
+            self.ssh_port_field = Gtk.Entry(text=str(self.ssh_port or ""), width_chars=6, max_length=5,
+                                            placeholder_text="Default")
+            fields.extend((("SSH username", self.user_field, True),
+                           ("SSH port", self.ssh_port_field, False)))
+            self.start_field = Gtk.Entry(text=self.remote_directory, width_chars=12)
+            self.start_field.set_placeholder_text("Remote home")
+        fields.append(("Tsunami port", self.port_field, False))
+        for name, widget, expand in fields:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            caption = label(name)
+            caption.set_mnemonic_widget(widget)
+            box.pack_start(caption, False, False, 0)
+            box.pack_start(widget, False, False, 0)
+            widget.connect("activate", lambda _: self.connect())
+            connection.pack_start(box, expand, expand, 0)
+        self.connect_button = button("Connect", self.connect, "network-transmit-receive-symbolic")
+        self.connect_button.get_style_context().add_class("primary")
+        self.connect_button.set_valign(Gtk.Align.END)
+        connection.pack_start(self.connect_button, False, False, 0)
+        if self.start_field is not None:
+            self.start_field.connect("activate", lambda _: self.connect())
+            caption = label("Start directory")
+            caption.set_mnemonic_widget(self.start_field)
+            actions.pack_start(caption, False, False, 0)
+            actions.pack_start(self.start_field, True, True, 0)
+            actions.pack_start(button("Site Manager", self.edit_servers, "folder-remote-symbolic"),
+                               False, False, 0)
+            self.bookmarks_button = button("Bookmarks", self.bookmarks_menu, "user-bookmarks-symbolic")
+            self.bookmarks_button.set_tooltip_text("Jump to saved directories (Ctrl+D adds one)")
+            self.bookmarks_popup = None
+            actions.pack_start(self.bookmarks_button, False, False, 0)
+        hidden = Gtk.CheckButton(label="Hidden files", active=self.show_hidden)
+        hidden.connect("toggled", lambda _: self.toggle_hidden())
+        self.folders_toggle = Gtk.CheckButton(label="Folder tree", active=self.show_folders)
+        self.folders_toggle.set_tooltip_text("Show or hide the folder trees (Ctrl+T)")
+        self.folders_toggle.connect("toggled", lambda button: self.set_folder_trees(button.get_active()))
+        self.cancel_button = button("Cancel", self.cancel_operation, "process-stop-symbolic")
+        for widget in (button("Refresh", self.refresh, "view-refresh-symbolic"), hidden, self.folders_toggle,
+                       self.cancel_button):
+            actions.pack_start(widget, False, False, 0)
+        strip.pack_start(actions, False, False, 0)
+        return strip
+
+    def transfer_panel(self):
+        # The last column holds each row's Transfer, so actions apply to the right job.
+        self.transfers = Gtk.ListStore(*[str] * len(self.QUEUE_COLUMNS), object)
+        queue = Gtk.TreeView(model=self.transfers)
+        columns = [text_column(queue, title, index, width)
+                   for index, (title, width) in enumerate(self.QUEUE_COLUMNS)]
+        # Shown only while checks are on; the jobs keep their results either way.
+        self.verified_column = columns[-1]
+        self.verified_column.set_visible(self.verify)
+        self.verified_column.set_cell_data_func(self.verified_column.get_cells()[0], self.verified_cell)
+        queue.set_tooltip_column(2)
+        queue.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        queue.connect("button-press-event", self.queue_button_press)
+        queue.connect("popup-menu", lambda _: self.queue_menu(None))
+        self.queue_view = queue
+        self.queue_popup = None
+        panel = Gtk.Notebook()
+        panel.set_size_request(-1, 150)
+        panel.append_page(scrolled(queue), label("Transfer queue"))
+        self.queue_button = button("", lambda: self.set_queue_running(not self.queue_running))
+        self.queue_button.set_always_show_image(True)
+        self.queue_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.queue_button.set_margin_end(4)
+        self.queue_button.show()
+        panel.set_action_widget(self.queue_button, Gtk.PackType.END)
+        self.queue_button_state = None
+        self.queue_shown = None
+        self.activity = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                    left_margin=10, right_margin=8, top_margin=6,
+                                    wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        panel.append_page(scrolled(self.activity), label("Activity log"))
+        self.panel = panel
+        return panel
+
+    QUEUE_COLUMNS = QUEUE_COLUMNS
+
+    def verified_cell(self, _column, renderer, model, position, _data):
+        job = model[position][len(self.QUEUE_COLUMNS)]
+        colour = VERIFIED_COLOURS.get(job.verified)
+        renderer.set_property("foreground-set", colour is not None)
+        if colour:
+            renderer.set_property("foreground", colour)
+        renderer.set_property("weight", Pango.Weight.BOLD if job.verified == "Mismatch" else Pango.Weight.NORMAL)
+
+    queue_row = staticmethod(queue_row)
+
+    def selected_jobs(self):
+        model, paths = self.queue_view.get_selection().get_selected_rows()
+        return [model[path][len(self.QUEUE_COLUMNS)] for path in paths]
+
+    def queue_button_press(self, view, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
+            return False
+        select_for_menu(view, event)
+        self.queue_menu(event)
+        return True
+
+    def queue_menu(self, event):
+        selected = self.selected_jobs()
+        jobs = [job for job in selected if job.status == "Queued"]
+        current = {job.priority for job in jobs}
+        menu = Gtk.Menu()
+        retry = [job for job in selected if job.status in ("Failed", "Cancelled")]
+        removable = [job for job in selected if job is not self.active_transfer]
+        finished = any(job.status in ("Done", "Failed", "Cancelled") for job in self.queue)
+        for text, action, enabled in (("Retry", lambda: self.retry(retry), bool(retry)),
+                                      ("Remove from queue", lambda: self.remove_jobs(removable), bool(removable)),
+                                      ("Clear finished", self.clear_finished, finished)):
+            item = Gtk.MenuItem(label=text)
+            item.set_sensitive(enabled)
+            item.connect("activate", lambda _, action=action: action())
+            menu.append(item)
+        menu.append(Gtk.SeparatorMenuItem())
+        heading = Gtk.MenuItem(label="Priority" if jobs else "Priority (only for queued files)")
+        heading.set_sensitive(False)
+        menu.append(heading)
+        for priority, name in enumerate(PRIORITIES):
+            item = Gtk.CheckMenuItem(label=name, draw_as_radio=True)
+            # Mark the priority only when every selected queued file shares it.
+            item.set_active(current == {priority})
+            item.set_sensitive(bool(jobs))
+            item.connect("activate", lambda _, priority=priority: self.set_priority(jobs, priority))
+            menu.append(item)
+        self.queue_popup = menu  # Keep a reference while the menu is open.
+        popup(menu, self.queue_view, event)
+        return True
+
+    def connection_fields(self):
+        fields = dict(host=self.target_field.get_text(), tsunami_port=self.port_field.get_text())
+        if not self.direct:
+            fields.update(username=self.user_field.get_text(), ssh_port=self.ssh_port_field.get_text(),
+                          remote_directory=self.start_field.get_text())
+        return fields
+
+    def show_connection(self, settings):
+        self.target_field.set_text(settings.host)
+        self.port_field.set_text(str(settings.tsunami_port))
+        if not self.direct:
+            self.user_field.set_text(settings.username)
+            self.ssh_port_field.set_text(str(settings.ssh_port or ""))
+            self.start_field.set_text(settings.remote_directory)
+
+    def apply_folder_trees(self):
+        for view in (self.local_view, self.remote_view):
+            view.set_folders_visible(self.show_folders)
+
+    def edit_servers(self, site=None):
+        SiteManager(self, site).run()
+
+    def bookmarks_menu(self):
+        found = self.saved_sites()
+        if found is None:
+            return
+        sites, current = found
+        connected = current is not None and self.connected_to_site
+        menu = Gtk.Menu()
+
+        def add(text, action=None, tooltip=None, parent=menu, submenu=None):
+            item = Gtk.MenuItem(label=text, use_underline=False)
+            item.set_sensitive(action is not None or submenu is not None)
+            if submenu is not None:
+                item.set_submenu(submenu)
+            if action is not None:
+                item.connect("activate", lambda _: action())
+            if tooltip:
+                item.set_tooltip_text(tooltip)
+            parent.append(item)
+            return item
+
+        describe = describe_bookmark
+
+        if current is None:
+            add("Not connected to a saved site")
+        else:
+            add(f"Bookmarks for {current.name}")
+            for bookmark in sorted(current.bookmarks, key=lambda item: item.name.casefold()):
+                add(f"    {bookmark.name}", lambda bookmark=bookmark: self.open_bookmark(current, bookmark),
+                    describe(bookmark))
+            if not current.bookmarks:
+                add("    No bookmarks yet")
+        others = [site for site in sites if site.bookmarks and site is not current]
+        if others:
+            sites_menu = Gtk.Menu()
+            for site in sorted(others, key=lambda item: item.name.casefold()):
+                site_menu = Gtk.Menu()
+                for bookmark in sorted(site.bookmarks, key=lambda item: item.name.casefold()):
+                    add(bookmark.name, lambda site=site, bookmark=bookmark: self.open_bookmark(site, bookmark),
+                        describe(bookmark), site_menu)
+                add(site.name, parent=sites_menu, submenu=site_menu)
+            add("Other sites", submenu=sites_menu)
+        menu.append(Gtk.SeparatorMenuItem())
+        add("Add bookmark for current directories…", self.add_bookmark if connected else None,
+            None if connected else "Connect to a site saved in the Site Manager to bookmark its directories")
+        add("Manage bookmarks…", lambda: self.edit_servers(current.name if current else None))
+        self.bookmarks_popup = menu  # Keep a reference while the menu is open.
+        menu.attach_to_widget(self.bookmarks_button)
+        menu.show_all()
+        menu.popup_at_widget(self.bookmarks_button, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def keypress(self, _window, event):
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        if event.keyval == Gdk.KEY_F5:
+            self.refresh()
+        elif event.keyval == Gdk.KEY_Escape:
+            self.cancel_operation()
+        elif ctrl and event.keyval == Gdk.KEY_l:
+            view = self.remote_view if self.remote_view.files.is_focus() else self.local_view
+            if view.path is not None:
+                view.path.grab_focus()
+        elif ctrl and event.keyval == Gdk.KEY_s and not self.direct:
+            self.edit_servers()
+        elif ctrl and event.keyval == Gdk.KEY_d and not self.direct:
+            self.add_bookmark()
+        elif ctrl and event.keyval == Gdk.KEY_t:
+            self.folders_toggle.set_active(not self.folders_toggle.get_active())
+        elif ctrl and event.keyval == Gdk.KEY_q:
+            self.quit()
+        else:
+            return False
+        return True
+
+    def update_views(self):
+        self.local_view.show(self.local.entries, self.local_dir)
+        remote_path = PurePosixPath(self.remote_directory) if self.managed and not self.starting else None
+        self.remote_view.show(self.remote.entries, remote_path)
+        self.connection.set_text(printable(self.remote_status))
+        self.connect_button.set_sensitive(not self.busy)
+        self.cancel_button.set_sensitive(self.cancellable)
+
+        jobs = tuple(self.queue_row(job) for job in self.queue)
+        identities = [id(job) for job in self.queue]
+        if identities == self.queue_shown:
+            # Same jobs in the same order: update only the rows that changed, such as progress.
+            for row, (new, old) in zip(self.transfers, zip(jobs, self.jobs_shown)):
+                if new != old:
+                    for column, (value, previous) in enumerate(zip(new, old)):
+                        if value != previous:
+                            row[column] = value
+            self.jobs_shown = jobs
+        elif jobs != self.jobs_shown:
+            # Rebuilding the rows drops the selection, so restore it by job.
+            selected = {id(job) for job in self.selected_jobs()}
+            self.transfers.clear()
+            selection = self.queue_view.get_selection()
+            for row, job in zip(jobs, self.queue):
+                position = self.transfers.append((*row, job))
+                if id(job) in selected:
+                    selection.select_iter(position)
+            self.jobs_shown, self.queue_shown = jobs, identities
+
+        messages = tuple(self.messages)
+        if messages != self.messages_shown:
+            buffer = self.activity.get_buffer()
+            buffer.set_text("\n".join(printable(line.text) for line in messages))
+            self.activity.scroll_to_iter(buffer.get_end_iter(), 0, False, 0, 0)
+            self.messages_shown = messages
+        state = self.queue_state
+        self.status.set_text(status_text(self, messages))
+        if self.queue_button_state != state:
+            self.queue_button_state = state
+            text, icon, tip = QUEUE_BUTTON[state]
+            self.queue_button.set_label(text)
+            self.queue_button.set_image(Gtk.Image.new_from_icon_name(icon + "-symbolic", Gtk.IconSize.BUTTON))
+            self.queue_button.set_tooltip_text(tip)
+
+    def wake(self):
+        # Called from transfer threads; GLib.idle_add is safe from any thread. One pending
+        # wake is enough, however many events arrive before it runs.
+        if not self.wake_pending:
+            self.wake_pending = True
+            GLib.idle_add(self.woken)
+
+    def woken(self):
+        self.wake_pending = False
+        if not self.closing:
+            self.poll_tasks()
+            self.update_views()
+        return GLib.SOURCE_REMOVE
+
+    def tick(self):
+        if self.closing:
+            return GLib.SOURCE_REMOVE
+        self.poll_tasks()
+        self.update_views()
+        return GLib.SOURCE_CONTINUE
+
+    def quit(self, *_args):
+        self.closing = True
+        Gtk.main_quit()
+        return True
+
+    def run(self):
+        self.start()
+        try:
+            self.update_views()
+            GLib.timeout_add(120, self.tick)
+            Gtk.main()
+        finally:
+            self.close()
+            self.window.destroy()
+
+
+def askpass():
+    prompt = sys.argv[1] if len(sys.argv) == 2 else "OpenSSH authentication"
+    mode = os.environ.get("SSH_ASKPASS_PROMPT")
+    if mode in ("confirm", "none"):
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION if mode == "confirm"
+                                   else Gtk.MessageType.INFO,
+                                   buttons=Gtk.ButtonsType.YES_NO if mode == "confirm"
+                                   else Gtk.ButtonsType.OK, text=prompt)
+        dialog.set_title("Tsunami NG · OpenSSH")
+        dialog.set_default_response(Gtk.ResponseType.NO if mode == "confirm" else Gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            print("yes")
+            return 0
+        return 0 if mode == "none" and response == Gtk.ResponseType.OK else 1
+
+    dialog = Gtk.Dialog(title="Tsunami NG · OpenSSH")
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Continue", Gtk.ResponseType.OK)
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    body = dialog.get_content_area()
+    body.set_border_width(14)
+    body.set_spacing(10)
+    message = label(prompt)
+    message.set_line_wrap(True)
+    entry = Gtk.Entry(visibility=False, activates_default=True, width_chars=38)
+    body.pack_start(message, False, False, 0)
+    body.pack_start(entry, False, False, 0)
+    body.show_all()
+    entry.grab_focus()
+    response = dialog.run()
+    value = entry.get_text()
+    dialog.destroy()
+    if response == Gtk.ResponseType.OK:
+        print(value)
+        return 0
+    return 1
+
+
+def run_askpass():
+    if not Gtk.init_check()[0]:
+        return 1
+    use_icon()
+    return askpass()
+
+
+def main(parser, options):
+    if not Gtk.init_check()[0]:
+        parser.exit(1, f"{parser.prog}: could not open a graphical display\n")
+    use_icon()
+    app = DesktopManager(*options)
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
+    signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
+    app.run()
+    return 0

@@ -334,7 +334,9 @@ class TerminalManager(FileManager):
             jobs.sort(key=lambda job: job.status not in ("Queued", "Receiving", "Sending"))
             for row, job in enumerate(jobs[self.queue_offset:self.queue_offset + rows], top + 1):
                 draw(self.screen, row, 0,
-                     f" {job.direction}  {job.status:<10} {file_size(job.entry.size):>10}  {job.name}",
+                     f" {job.direction}  {job.status + (' ' + job.note if job.note else ''):<10} "
+                     f"{file_size(job.entry.size):>10}  "
+                     + (f"{job.verified or '':<12} " if self.verify else "") + job.name,
                      width)
             if not jobs:
                 draw(self.screen, top + 1, 0, " No transfers yet", width)
@@ -392,7 +394,8 @@ class TerminalManager(FileManager):
             (("Commands", 16), (("Connect", curses.KEY_F2), ("Transfer queue", curses.KEY_F3),
                                 ("Transfer log", curses.KEY_F7), ("Cancel operation", curses.KEY_F8),
                                 ("Quit", curses.KEY_F10))),
-            (("Options", 27), (("Cycle theme", curses.KEY_F4), ("Toggle hidden", ord(".")))),
+            (("Options", 27), (("Cycle theme", curses.KEY_F4), ("Toggle hidden", ord(".")),
+                               ("Verify transfers", ord("v")), ("Compression", ord("z")))),
             (("Right", 37), (("Focus remote", curses.KEY_RIGHT), ("Refresh", curses.KEY_F6))),
         )
         choice, item = 0, 0
@@ -483,6 +486,10 @@ class TerminalManager(FileManager):
                 self.cancel_operation()
             elif key == ord("."):
                 self.toggle_hidden()
+            elif key in (ord("v"), ord("V")):
+                self.set_verify(not self.verify)
+            elif key in (ord("z"), ord("Z")):
+                self.set_compress(not self.compress)
 
 
 def main():

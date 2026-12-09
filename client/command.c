@@ -476,7 +476,16 @@ int command_get(command_t *command, ttp_session_t *session)
              warn("Repeat of retransmission requests failed");
              goto abort;
           }
+          continue;  /* nothing was received, so there is no block to process */
       }
+
+      /* ignore anything that is not a whole block of this file: a short datagram, or a
+       * stray one from another transfer whose block number would index past our tables */
+      if (status < 6 + (int) session->parameter->block_size)
+          continue;
+      if (ntohl(*((u_int32_t *) local_datagram)) == 0 ||
+          ntohl(*((u_int32_t *) local_datagram)) > xfer->block_count)
+          continue;
 
       /* retrieve the block number and block type */
       this_block = ntohl(*((u_int32_t *) local_datagram));       // in range of 1..xfer->block_count

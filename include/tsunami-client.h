@@ -108,6 +108,7 @@ extern const u_char     DEFAULT_BLOCKDUMP;      /* the default to write bitmap d
 #define MAX_BLOCKS_QUEUED          4096         /* maximum number of blocks in ring buffer      */
 #define UPDATE_PERIOD              350000LL     /* length of the update period in microseconds  */
 #define PROGRESS_MARKER            "TSUNAMI-NG-PROGRESS"  /* stderr: marker, bytes received, file size */
+#define BATCH_MARKER               "TSUNAMI-NG-BATCH"     /* stderr: marker, START/DONE/FAILED, file number */
 #define PROGRESS_PERIOD            1000000LL    /* at most one progress line per this many usec */
 
 extern const int        MAX_COMMAND_LENGTH;     /* maximum length of a single command           */

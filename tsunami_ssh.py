@@ -10,15 +10,20 @@ import selectors
 import signal
 import socket
 import shlex
+import shutil
 import subprocess
 import tempfile
 from threading import Event
 import time
 
+from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
 from tsunami_sftp import list_directory, walk_directory
+
+WORK_MARKER = b"TSUNAMI-NG-WORK "
 
 
 PROGRESS_MARKER = b"TSUNAMI-NG-PROGRESS "
+RECEIVER_MARKER = b"TSUNAMI-NG-RECEIVER "
 
 
 def progress_line(line):
@@ -119,6 +124,15 @@ def versioned_name(prefix, binary):
     return f"{prefix}-{digest}"
 
 
+@contextmanager
+def cleaned(folder):
+    """Remove folder and its contents afterwards."""
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def read_output(stream):
     """The last 16 KiB of a command's output, without progress lines."""
     stream.seek(0)
@@ -135,6 +149,7 @@ class RemoteSession:
         self.temp = tempfile.TemporaryDirectory(prefix="tsunami-ssh-", dir="/tmp")
         self.control = str(Path(self.temp.name) / "control")
         self.binaries = set()
+        self.tools = None       # compression tools the server has, once asked
 
     def authenticate(self, cancel=None, askpass=None):
         command = ["ssh", *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
@@ -201,6 +216,34 @@ class RemoteSession:
     def rename(self, source, target, directory, cancel):
         return list_directory(self.ssh("sftp", subsystem=True), directory, cancel,
                               lambda sftp: sftp.rename(source, target))
+
+    # Prints one SHA-256 per path, in order, or "-" for a file that could not be read.
+    # GNU tools prefix the line with a backslash when the name holds one, hence the strip.
+    CHECKSUM_SCRIPT = r"""
+        if command -v sha256sum >/dev/null 2>&1; then sum256() { sha256sum -b -- "$1"; }
+        elif command -v shasum >/dev/null 2>&1; then sum256() { shasum -a 256 -b -- "$1"; }
+        elif command -v openssl >/dev/null 2>&1; then sum256() { openssl dgst -sha256 -r "$1"; }
+        else echo "The server has no sha256sum, shasum or openssl to check files with" >&2; exit 3
+        fi
+        for path in %s; do
+            if digest=$(sum256 "$path" </dev/null 2>/dev/null); then
+                digest=${digest#\\}
+                printf '%%.64s\n' "$digest"
+            else
+                echo -
+            fi
+        done
+    """
+
+    def checksums(self, paths, cancel):
+        """SHA-256 hex digests of remote files, with None for any that could not be read."""
+        safe = [path if path.startswith("/") else "./" + path for path in map(str, paths)]
+        script = self.CHECKSUM_SCRIPT % " ".join(shlex.quote(path) for path in safe)
+        output, _ = run_client(self.ssh(script), cancel)
+        digests = os.fsdecode(output).split()
+        if len(digests) != len(safe):
+            raise RuntimeError("The server answered with the wrong number of checksums")
+        return [None if digest == "-" else digest.lower() for digest in digests]
 
     def provision(self, name, binary, cancel):
         if name in self.binaries:
@@ -331,8 +374,15 @@ class RemoteSession:
             run_client([*args, "cancel", "-L", route, *target], Event(), timeout=5)
 
     @contextmanager
-    def sender(self, source, cancel, probe):
-        request = transfer_name(source.name)
+    def sender(self, sources, cancel, probe):
+        """Serve remote files to one client session; yields (address, port, secret, work).
+        Sources are absolute paths, which the client then requests by the same names. work is
+        a private folder on the server whose files may be requested too, such as compressed
+        copies, or None if it could not be made."""
+        for source in sources:
+            if not source.is_absolute() or "\n" in str(source) or "\r" in str(source):
+                raise ValueError(f"Cannot serve {source} over Tsunami")
+        files = " ".join(shlex.quote(str(source)) for source in sources)
         # provision() keeps whatever copy is installed, so name each build by its contents.
         daemon = versioned_name("tsunamid", self.server_binary)
         self.provision(daemon, self.server_binary, cancel)
@@ -345,15 +395,19 @@ class RemoteSession:
                     exit 1 ;;
             esac
             printf 'Sending UDP to %s\\n' "$receiver"
-            cd {shlex.quote(str(source.parent))}
+            # Compressed copies are made in here during the session, and served from it.
+            work=$(mktemp -d -- "$HOME/.tsunami-ng/work.XXXXXXXXXX" 2>/dev/null) || work=
+            [ -z "$work" ] || printf '{WORK_MARKER.decode()}%s\\n' "$work"
+            cd /
             exec 3<&0
             # --punch lets a client behind NAT open the UDP path; without a punch the
             # server falls back to sending to the SSH client address.
             setsid "$HOME/.tsunami-ng/{daemon}" --managed --punch --port={self.port} \
-                --upload-receiver="$receiver" {shlex.quote(request)} </dev/null &
+                --upload-receiver="$receiver" ${{work:+"--managed-dir=$work"}} {files} </dev/null &
             server=$!
             stop() {{
                 trap - EXIT HUP INT TERM
+                [ -z "$work" ] || rm -rf -- "$work"
                 kill -TERM "-$server" 2>/dev/null || kill -TERM "$server" 2>/dev/null || :
                 wait "$server" 2>/dev/null || :
             }}
@@ -381,7 +435,10 @@ class RemoteSession:
                             raise RuntimeError(
                                 f"Could not reach remote Tsunami through SSH forwarding: {error}"
                             ) from error
-                        yield "127.0.0.1", forwarded_port, request, secret
+                        found = [line[len(WORK_MARKER):] for line in
+                                 os.pread(output.fileno(), 16384, 0).splitlines() if line.startswith(WORK_MARKER)]
+                        work = os.fsdecode(found[0]) if found and found[0].startswith(b"/") else None
+                        yield "127.0.0.1", forwarded_port, secret, work
             except (OSError, RuntimeError) as error:
                 diagnostics = read_output(output)
                 if diagnostics and not cancel.is_set():
@@ -429,6 +486,12 @@ class RemoteSession:
             return "\n".join(filter(None, (udp_target, details, diagnostics)))
 
     def forward_upload(self, local_port, request, destination, size, secret, cancel, progress=None):
+        with self.forward_remote(local_port, cancel) as port:
+            return self.receive_upload(port, request, destination, size, secret, cancel, progress)
+
+    @contextmanager
+    def forward_remote(self, local_port, cancel):
+        """Forward a server loopback port to local_port; yields the server's port."""
         args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         route = f"127.0.0.1:{{}}:127.0.0.1:{local_port}"
@@ -442,9 +505,136 @@ class RemoteSession:
         try:
             if cancel.is_set():
                 raise RuntimeError("Cancelled")
-            return self.receive_upload(port, request, destination, size, secret, cancel, progress)
+            yield port
         finally:
             run_client([*args, "cancel", "-R", route.format(port), *target], Event(), timeout=5)
+
+    def compression_tools(self, cancel):
+        """The compression tools the server has, asked once per session."""
+        if self.tools is None:
+            output, _ = run_client(self.ssh(REMOTE_TOOLS), cancel, timeout=15)
+            self.tools = frozenset(os.fsdecode(output).split())
+        return self.tools
+
+    def compress_remote(self, tool, source, work, cancel, report=None):
+        """Compress a server file into work; returns (path, size), or raises Skipped when it is
+        not worth it. report is called with the bytes read so far."""
+        result = None
+        with subprocess.Popen(self.ssh(remote_compress_script(tool, source, work)), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            buffer = b""
+            try:
+                while True:
+                    if cancel.is_set():
+                        raise RuntimeError("Cancelled")
+                    if not select.select([process.stdout], [], [], 0.2)[0]:
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                    *lines, buffer = buffer.split(b"\n")
+                    for line in lines:
+                        word, _, rest = os.fsdecode(line).partition(" ")
+                        if word == "PROGRESS" and rest.isdigit() and report is not None:
+                            report(int(rest))
+                        elif word in ("COMPRESSED", "SKIPPED"):
+                            result = word, rest
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        if result is None:
+            raise Skipped("compression on the server stopped unexpectedly")
+        if result[0] == "SKIPPED":
+            raise Skipped(result[1])
+        size, _, path = result[1].partition(" ")
+        return path, int(size)
+
+    def remove_quietly(self, path):
+        """Remove a leftover file on the server, if the session still works."""
+        try:
+            run_client(self.ssh(f"rm -f -- {shlex.quote(str(path))}"), Event(), timeout=5)
+        except (OSError, RuntimeError):
+            pass
+
+    def install_compressed(self, tool, packed, destination, size, cancel):
+        """Decompress an uploaded copy into place on the server."""
+        run_client(self.ssh(remote_install_script(tool, packed, destination, size)), cancel)
+
+    def stop_receiver(self, output):
+        """Stop a batch receiver mid-file; it removes its partial file as it exits."""
+        found = [line[len(RECEIVER_MARKER):] for line in os.pread(output.fileno(), 65536, 0).splitlines()
+                 if line.startswith(RECEIVER_MARKER)]
+        if found and found[0].isdigit():
+            try:
+                run_client(self.ssh(f"kill -TERM {int(found[0])} 2>/dev/null || :"), Event(), timeout=5)
+            except (OSError, RuntimeError):
+                pass    # it also gives up once its connection to the stopped sender fails
+
+    @contextmanager
+    def receiver_batch(self, sources, local_server, cancel):
+        """Serve local files to one receiver on the server; yields (process, output, work).
+
+        Write NUL-terminated pairs of local source and remote destination to
+        process.stdin; the receiver's batch markers and progress lines arrive in
+        output, a file. Sources are absolute paths, which are requested by the same names.
+        Files in work, a private local folder, may be requested too, such as compressed copies."""
+        for source in sources:
+            if not source.is_absolute() or "\n" in str(source) or "\r" in str(source):
+                raise ValueError(f"Cannot serve {source} over Tsunami")
+        self.receiver = versioned_name("tsunami", self.client_binary)
+        self.provision(self.receiver, self.client_binary, cancel)
+        receiver = socket.gethostbyname(self.host)
+        secret = secrets.token_hex(32)
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tsunami-ng"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        work = tempfile.mkdtemp(prefix="work.", dir=cache)
+        command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}",
+                   f"--managed-dir={work}", *map(str, sources)]
+        env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
+        # The receiver keeps this shell's process ID, which Cancel uses to stop it mid-file.
+        script = (f'echo "{RECEIVER_MARKER.decode()}$$"\n'
+                  f'TSUNAMI_NG_PROGRESS=1 exec "$HOME/.tsunami-ng/{self.receiver}" '
+                  f'--receive-batch 127.0.0.1 "$forwarded_port"')
+        with tempfile.TemporaryFile() as errors, cleaned(work):
+            sender = subprocess.Popen(command, cwd="/", env=env, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+
+            def stop_sender():
+                # Without its sender the receiver's connection fails, so it gives up promptly.
+                try:
+                    os.killpg(sender.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                sender.wait()
+
+            try:
+                try:
+                    if not select.select([sender.stdout], [], [], 5)[0]:
+                        raise RuntimeError("Local Tsunami sender did not report its port")
+                    port = sender.stdout.readline().strip()
+                    if not port.isdigit():
+                        raise RuntimeError("Local Tsunami sender failed to start")
+                    with self.forward_remote(int(port), cancel) as forwarded, \
+                            tempfile.TemporaryFile() as output, \
+                            self.remote_process(f"forwarded_port={forwarded}\n" + script,
+                                                secret, output, "upload") as process:
+                        try:
+                            yield process, output, Path(work)
+                        finally:
+                            if cancel.is_set():
+                                stop_sender()
+                                self.stop_receiver(output)
+                finally:
+                    stop_sender()
+                    sender.stdout.close()
+            except (OSError, RuntimeError) as error:
+                if not cancel.is_set():
+                    diagnostics = read_output(errors)
+                    raise RuntimeError("\n".join(filter(None, (str(error), f"Sending UDP to {receiver}",
+                                                                 diagnostics)))) from error
+                raise
 
     def receive_upload(self, port, request, destination, size, secret, cancel, progress=None):
         name = shlex.quote("./" + destination.name)

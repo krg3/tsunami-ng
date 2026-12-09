@@ -119,6 +119,7 @@ typedef struct {
     const char          *upload_receiver; /* IPv4 UDP address when TCP is forwarded */
     int                 managed;       /* Restrict requests to the configured share */
     int                 punch;         /* Learn the UDP destination from a client punch */
+    const char          *managed_dir;  /* Managed mode also serves regular files directly in here */
     char                **file_names;   /* Store the local file_names on server       */
     size_t              *file_sizes;    /* Store the local file sizes on server       */
     u_int16_t           file_name_size; /* Store the total size of the array          */

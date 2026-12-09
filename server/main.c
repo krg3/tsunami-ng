@@ -478,6 +478,7 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
                      { "managed",    0, NULL, 'm' },
                      { "upload-receiver", 1, NULL, 'U' },
                      { "punch",      0, NULL, 'P' },
+                     { "managed-dir", 1, NULL, 'D' },
                      #endif
                      #ifdef VSIB_REALTIME
                      { "vsibmode",   1, NULL, 'M' },
@@ -519,6 +520,8 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
         case 'U': parameter->upload_receiver = optarg;
              break;
         case 'P': parameter->punch = 1;
+             break;
+        case 'D': parameter->managed_dir = optarg;
              break;
         #endif
 
@@ -585,6 +588,9 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
     }
     if (parameter->punch && !parameter->managed)
         error("UDP hole punching requires managed mode");
+    if (parameter->managed_dir && (!parameter->managed || parameter->managed_dir[0] != '/' ||
+                                   strlen(parameter->managed_dir) >= MAX_FILENAME_LENGTH))
+        error("A managed directory requires managed mode and an absolute path");
     if (parameter->managed) {
         const char *secret = getenv("TSUNAMI_NG_PASSPHRASE");
         if (!secret || strlen(secret) < 32)
@@ -604,11 +610,19 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
             error("Could not allocate the shared file list");
         fprintf(stderr, "\nThe specified %d files will be listed on GET *:\n", parameter->total_files);
         for (counter=0; counter < argc-optind; counter++) {
-            if (stat(parameter->file_names[counter], &filestat) < 0)
-                error("Could not stat a shared file");
+            if (stat(parameter->file_names[counter], &filestat) < 0) {
+                /* A managed batch lists many files; one that vanished fails only its own request. */
+                if (!parameter->managed)
+                    error("Could not stat a shared file");
+                fprintf(stderr, "Warning: cannot read shared file %s\n", parameter->file_names[counter]);
+                filestat.st_size = 0;
+            }
             parameter->file_sizes[counter] = filestat.st_size;
             parameter->file_name_size += strlen(parameter->file_names[counter])+1;
-            fprintf(stderr, " %3d)   %-20s  %llu bytes\n", counter+1, parameter->file_names[counter], (ull_t)parameter->file_sizes[counter]);
+            if (counter < 20 || !parameter->managed)
+                fprintf(stderr, " %3d)   %-20s  %llu bytes\n", counter+1, parameter->file_names[counter], (ull_t)parameter->file_sizes[counter]);
+            else if (counter == 20)
+                fprintf(stderr, "   ... and %d more\n", argc - optind - 20);
         }
         fprintf(stderr, "total characters %d\n", parameter->file_name_size);
     }

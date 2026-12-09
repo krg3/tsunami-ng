@@ -214,8 +214,13 @@ int create_udp_socket(ttp_parameter_t *parameter)
             /* and try to bind it */
             status = bind(socket_fd, info->ai_addr, info->ai_addrlen);
             if (status == 0) {
-                parameter->client_port = ntohs(((struct sockaddr_in*)info->ai_addr)->sin_port);
-                fprintf(stderr, "Receiving data on UDP port %d\n", parameter->client_port);
+                struct sockaddr_storage bound;
+                socklen_t               bound_length = sizeof(bound);
+                /* report the port actually bound, which differs when asking for port 0 */
+                if (getsockname(socket_fd, (struct sockaddr *) &bound, &bound_length) == 0)
+                    fprintf(stderr, "Receiving data on UDP port %d\n", ntohs(bound.ss_family == AF_INET6
+                            ? ((struct sockaddr_in6 *) &bound)->sin6_port
+                            : ((struct sockaddr_in *) &bound)->sin_port));
                 break;
             }
    

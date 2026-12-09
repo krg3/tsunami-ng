@@ -575,17 +575,25 @@ int ttp_open_transfer(ttp_session_t *session)
 
     /* try to open the file for reading */
     if (param->managed) {
-        for (i = 0; i < param->total_files; i++) {
-            if (strcmp(filename, param->file_names[i]) == 0) {
-                struct stat info;
-                int fd = open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-                if (fd >= 0) {
-                    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode))
-                        xfer->file = fdopen(fd, "r");
-                    if (!xfer->file)
-                        close(fd);
-                }
-                break;
+        int allowed = 0;
+        for (i = 0; i < param->total_files && !allowed; i++)
+            allowed = strcmp(filename, param->file_names[i]) == 0;
+        /* Files made during the session, such as compressed copies, may be served from the
+         * managed directory: only names directly inside it, never in a subfolder. */
+        if (!allowed && param->managed_dir) {
+            size_t      length = strlen(param->managed_dir);
+            const char *name = filename + length + 1;
+            allowed = strncmp(filename, param->managed_dir, length) == 0 && filename[length] == '/' &&
+                      *name && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, "..");
+        }
+        if (allowed) {
+            struct stat info;
+            int fd = open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            if (fd >= 0) {
+                if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode))
+                    xfer->file = fdopen(fd, "r");
+                if (!xfer->file)
+                    close(fd);
             }
         }
     } else {

@@ -354,6 +354,12 @@ int ttp_open_port(ttp_session_t *session)
     int             status;
     u_int16_t      *port;
 
+    /* When punching, take a fresh port for every transfer: the punch tells the server
+     * where to send, and datagrams still on their way to an earlier transfer then
+     * arrive at a closed port instead of being mistaken for this file's blocks. */
+    if (session->parameter->punch_host)
+        session->parameter->client_port = 0;
+
     /* open a new datagram socket */
     session->transfer.udp_fd = create_udp_socket(session->parameter);
     if (session->transfer.udp_fd < 0)
