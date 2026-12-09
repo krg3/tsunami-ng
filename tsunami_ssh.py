@@ -56,31 +56,47 @@ def read_output(stream):
 
 
 class RemoteSession:
-    def __init__(self, target, port, server_binary, client_binary):
+    def __init__(self, target, port, server_binary, client_binary, *, ssh_port=None):
         self.target = target
         self.port = port
+        self.ssh_options = ["-o", f"Port={ssh_port}"] if ssh_port is not None else []
         self.server_binary = server_binary
         self.client_binary = client_binary
         self.temp = tempfile.TemporaryDirectory(prefix="tsunami-ssh-", dir="/tmp")
         self.control = str(Path(self.temp.name) / "control")
         self.binaries = set()
 
-    def authenticate(self):
-        """Run with the local terminal available for host-key and login prompts."""
-        subprocess.run(
-            ["ssh", "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
-             "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
-             "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10", "--", self.target],
-            check=True,
-        )
+    def authenticate(self, cancel=None, askpass=None):
+        command = ["ssh", *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
+                   "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
+                   "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10", "--", self.target]
+        if not askpass:
+            subprocess.run(command, check=True)
+            return
+
+        env = {**os.environ, "SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force",
+               "TSUNAMI_NG_ASKPASS": "1"}
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=errors,
+        ) as process:
+            while process.poll() is None:
+                if cancel.wait(0.1):
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    raise RuntimeError("SSH login cancelled")
+            if process.returncode:
+                raise RuntimeError(read_output(errors) or f"SSH exited with status {process.returncode}")
 
     def ssh(self, *arguments, subsystem=False):
         options = ["-s"] if subsystem else []
-        return ["ssh", "-T", "-S", self.control, "-o", "BatchMode=yes",
+        return ["ssh", *self.ssh_options, "-T", "-S", self.control, "-o", "BatchMode=yes",
                 "-o", "ProxyCommand=false", *options, "--", self.target, *arguments]
 
     def connect(self, directory, cancel):
-        resolved, _ = run_client(["ssh", "-G", "--", self.target], cancel, timeout=10)
+        resolved, _ = run_client(["ssh", *self.ssh_options, "-G", "--", self.target], cancel, timeout=10)
         self.host = next((line.split(" ", 1)[1] for line in os.fsdecode(resolved).splitlines()
                           if line.startswith("hostname ")), self.target.rsplit("@", 1)[-1])
         return self.list(directory, cancel)
@@ -126,7 +142,7 @@ class RemoteSession:
         batch = f'put "./{basename}" "{upload}"\n'.encode(errors="surrogateescape")
         try:
             run_client(
-                ["sftp", "-b", "-", "-o", f"ControlPath={self.control}", "-o", "BatchMode=yes",
+                ["sftp", *self.ssh_options, "-b", "-", "-o", f"ControlPath={self.control}", "-o", "BatchMode=yes",
                  "-o", "ProxyCommand=false", "--", self.target],
                 cancel, input_data=batch, cwd=binary.parent, timeout=60,
             )
@@ -191,7 +207,7 @@ class RemoteSession:
 
     @contextmanager
     def forward_download(self, cancel):
-        args = ["ssh", "-S", self.control, "-O"]
+        args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         if cancel.is_set():
             raise RuntimeError("Cancelled")
@@ -310,7 +326,7 @@ class RemoteSession:
             return "\n".join(filter(None, (udp_target, details, diagnostics)))
 
     def forward_upload(self, local_port, request, destination, size, secret, cancel):
-        args = ["ssh", "-S", self.control, "-O"]
+        args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         route = f"127.0.0.1:{{}}:127.0.0.1:{local_port}"
         # Finish the forwarding request even if cancelled, so its port is known
@@ -378,7 +394,7 @@ class RemoteSession:
     def close(self):
         try:
             if Path(self.control).exists():
-                run_client(["ssh", "-S", self.control, "-O", "exit", "--", self.target],
+                run_client(["ssh", *self.ssh_options, "-S", self.control, "-O", "exit", "--", self.target],
                            Event(), timeout=5)
         finally:
             self.temp.cleanup()

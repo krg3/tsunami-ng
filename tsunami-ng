@@ -1,26 +1,12 @@
 #!/usr/bin/env python3
 """Terminal file manager for the Tsunami UDP client."""
-import argparse
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from configparser import ConfigParser
-from contextlib import nullcontext
 import curses
 from dataclasses import dataclass
-from datetime import datetime
-import os
-from pathlib import Path, PurePosixPath
-import re
-import shutil
 import signal
-import stat
-import subprocess
-import tempfile
-from threading import Event
-import time
 import unicodedata
 
-from tsunami_ssh import RemoteSession, run_client, transfer_name
+from tsunami_manager import FileManager, file_size, handle_termination, launch_options, printable
+from tsunami_profiles import Connection
 
 
 @dataclass(frozen=True)
@@ -53,107 +39,6 @@ THEMES = {
     ),
 }
 
-LOG_TIMESTAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4})  (.*)$")
-
-
-@dataclass(frozen=True)
-class LogLine:
-    timestamp: str
-    message: str
-    detail: bool = False
-
-    @property
-    def text(self):
-        indent = "    " if self.detail else ""
-        return f"{self.timestamp}  {indent}{self.message}"
-
-
-def local_timestamp():
-    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
-
-
-def read_history(path, limit):
-    with path.open("rb") as history:
-        start = max(0, history.seek(0, os.SEEK_END) - 65536)
-        if start:
-            history.seek(start - 1)
-            if history.read(1) != b"\n":
-                history.readline()
-        else:
-            history.seek(0)
-        tail = os.fsdecode(history.read())
-    lines = deque(maxlen=limit)
-    timestamp = ""
-    for line in tail.splitlines():
-        match = LOG_TIMESTAMP.fullmatch(line)
-        if match:
-            timestamp, message = match.groups()
-            detail = message.startswith("    ")
-            lines.append(LogLine(timestamp, message[4:] if detail else message, detail))
-        elif timestamp and line.startswith("    "):
-            # Old diagnostics inherited the timestamp of their parent entry.
-            lines.append(LogLine(timestamp, line[4:], detail=True))
-    return lines
-
-
-@dataclass(frozen=True)
-class FileEntry:
-    name: str
-    size: int
-    directory: bool = False
-
-
-@dataclass
-class Transfer:
-    direction: str
-    entry: FileEntry
-    local: Path
-    remote: str
-    status: str = "Queued"
-
-    @property
-    def destination(self):
-        return str(self.local) if self.direction == "Get" else self.remote
-
-
-@dataclass
-class Pane:
-    entries: list
-    selected: int = 0
-    offset: int = 0
-
-    def replace(self, entries):
-        previous = self.current
-        self.entries = entries
-        self.selected = next(
-            (i for i, entry in enumerate(entries) if previous and entry.name == previous.name),
-            0,
-        )
-        self.offset = 0
-
-    @property
-    def current(self):
-        return self.entries[self.selected] if self.entries else None
-
-    def move(self, amount):
-        self.selected = min(max(0, self.selected + amount), max(0, len(self.entries) - 1))
-
-
-def file_size(size):
-    unit = "B"
-    value = size
-    for next_unit in ("KiB", "MiB", "GiB", "TiB", "PiB", "EiB"):
-        if value < 1024:
-            break
-        value /= 1024
-        unit = next_unit
-    return f"{value} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-
-
-def printable(text):
-    return "".join(character if character.isprintable() else "?" for character in str(text))
-
-
 def fit(text, width, pad=False):
     text = printable(text)
     if text.isascii():
@@ -181,157 +66,20 @@ def draw(window, row, col, text, width, style=0):
         pass
 
 
-def client_environment(secret):
-    return {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret} if secret else None
-
-
-def read_shared_files(client, host, port, cancel, secret="", timeout=15):
-    output, _ = run_client([client, "--list-files", host, str(port)], cancel,
-                           timeout=timeout, env=client_environment(secret))
-    fields = output.split(b"\0")
-    if fields.pop() or len(fields) % 2:
-        raise ValueError("Invalid shared file listing")
-    entries = [FileEntry(os.fsdecode(name), int(size))
-               for name, size in zip(fields[::2], fields[1::2])]
-    return sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
-
-
-def download_file(client, job, session, host, port, cancel):
-    def probe(address, tcp_port, secret):
-        run_client([client, "--probe", address, str(tcp_port)], cancel,
-                   timeout=1, env=client_environment(secret))
-
-    if os.path.lexists(job.local):
-        raise FileExistsError(f"Destination already exists: {job.local}")
-    sender = (session.sender(PurePosixPath(job.remote), cancel, probe) if session
-              else nullcontext((host, port, job.remote, "")))
-    with tempfile.TemporaryDirectory(prefix=".tsunami-ng-", dir=job.local.parent) as staging:
-        with sender as (address, tcp_port, request, secret):
-            try:
-                output, diagnostics = run_client(
-                    [client, "--download-file", address, str(tcp_port), request, "download"],
-                    cancel, cwd=staging, env=client_environment(secret),
-                )
-            except RuntimeError as error:
-                if session and "No Tsunami UDP packets received" in str(error):
-                    raise RuntimeError(
-                        f"Tsunami connected through SSH, but no UDP data reached this client.\n{error}"
-                    ) from error
-                raise
-        if cancel.is_set():
-            raise RuntimeError("Cancelled")
-        received = Path(staging) / "download"
-        if received.stat().st_size != job.entry.size:
-            raise OSError("Downloaded size differs from the queued size. Refresh and try again.")
-        os.link(received, job.local)
-    return "\n".join(filter(None, (os.fsdecode(output).strip(), diagnostics)))
-
-
-class FileManager:
-    def __init__(self, screen, client, config_dir, local_server, server_binary, client_binary, direct):
+class TerminalManager(FileManager):
+    def __init__(self, screen, *options):
         self.screen = screen
-        self.client = client
-        self.local_server = local_server
-        self.server_binary = server_binary
-        self.client_binary = client_binary
-        self.direct = direct
-        self.managed = None
-        self.starting = False
-        self.remote_directory = "."
-        self.remote_entries = []
-        self.refresh_needed = False
-        self.config_path = config_dir / "tsunami-ng.conf"
-        self.log_path = config_dir / "tsunami-ng.log"
-        self.messages = deque(maxlen=250)
         self.log_offset = 0
         self.queue_offset = 0
-        self.logs_visible = False
+        self.drawer = None
         self.focus = 0
-        self.local = Pane([])
-        self.remote = Pane([])
-        self.queue = []
-        self.cancel = Event()
-        self.browse_cancel = Event()
-        self.browse_task = None
-        self.transfer_task = None
-        self.active_transfer = None
-        self.host = ""
-        self.port = 46224
-        self.local_dir = Path.cwd()
-        self.show_hidden = False
-        self.remote_status = "F2 Connect"
-        self.theme = "classic"
-        self.config_dirty = not self.config_path.exists()
-        try:
-            self.messages.extend(read_history(self.log_path, self.messages.maxlen))
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            self.messages.append(LogLine(local_timestamp(), f"Could not read history: {error}"))
-        self.read_config()
-
-    def read_config(self):
-        config = ConfigParser(interpolation=None)
-        try:
-            with self.config_path.open(encoding="utf-8", errors="surrogateescape") as stream:
-                config.read_file(stream)
-            self.host = config.get("connection", "host", fallback="")
-            self.remote_directory = config.get("connection", "remote_directory", fallback=".")
-            port = config.getint("connection", "port", fallback=46224)
-            if not 1 <= port <= 65535:
-                raise ValueError("Port must be between 1 and 65535")
-            self.port = port
-            self.show_hidden = config.getboolean("panes", "show_hidden", fallback=False)
-            theme = config.get("appearance", "theme", fallback="classic").strip().lower()
-            if theme in THEMES:
-                self.theme = theme
-            else:
-                self.log(f"Unknown theme {theme!r}. Using Classic.")
-            directory = Path(config.get("panes", "local_directory", fallback=str(Path.cwd())))
-            if directory.is_dir():
-                self.local_dir = directory.resolve()
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, ConfigParser.Error) as error:
-            self.log(f"Config error: {error}")
-
-    def save_config(self):
-        if not self.config_dirty:
-            return
-        config = ConfigParser(interpolation=None)
-        config["connection"] = {"host": self.host, "port": str(self.port),
-                                "remote_directory": self.remote_directory}
-        config["panes"] = {"local_directory": str(self.local_dir), "show_hidden": str(self.show_hidden)}
-        config["appearance"] = {"theme": self.theme}
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", errors="surrogateescape",
-                                             dir=self.config_path.parent, delete=False) as stream:
-                temporary = Path(stream.name)
-                config.write(stream)
-            temporary.replace(self.config_path)
-            self.config_dirty = False
-        except (OSError, UnicodeError) as error:
-            self.log(f"Could not save preferences: {error}")
-        finally:
-            if temporary:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError as error:
-                    self.log(f"Could not remove temporary preferences: {error}")
+        self.marks = [set(), set()]
+        self.pane_paths = None
+        super().__init__(*options)
 
     def log(self, message, details=""):
-        timestamp = local_timestamp()
-        records = [LogLine(timestamp, printable(message))]
-        records.extend(LogLine(timestamp, printable(line), detail=True) for line in details.splitlines())
-        self.messages.extend(records)
+        super().log(message, details)
         self.log_offset = 0
-        try:
-            fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as stream:
-                stream.write("".join(record.text + "\n" for record in records))
-        except OSError as error:
-            self.messages.append(LogLine(local_timestamp(), f"Could not write history: {error}"))
 
     def apply_theme(self):
         self.header_style = self.selection_style = curses.A_REVERSE
@@ -360,213 +108,6 @@ class FileManager:
         self.save_config()
         self.log(f"Theme set to {THEMES[self.theme][0]}")
 
-    def scan_local(self, directory):
-        try:
-            with os.scandir(directory) as contents:
-                entries = []
-                for item in contents:
-                    if not self.show_hidden and item.name.startswith("."):
-                        continue
-                    try:
-                        info = item.stat()
-                    except OSError:
-                        continue
-                    if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
-                        entries.append(FileEntry(item.name, info.st_size, stat.S_ISDIR(info.st_mode)))
-        except OSError as error:
-            self.log(f"Could not read {directory}: {error}")
-            return
-        entries.sort(key=lambda entry: (not entry.directory, entry.name.casefold(), entry.name))
-        if directory.parent != directory:
-            entries.insert(0, FileEntry("..", 0, True))
-        if directory != self.local_dir:
-            self.local = Pane([])
-            self.config_dirty = True
-        self.local_dir = directory
-        self.local.replace(entries)
-
-    def list_remote(self, directory=None):
-        if self.browse_task or not self.host:
-            return
-        self.browse_cancel.clear()
-        self.remote_status = self.remote_caption() + " (loading)"
-        if self.direct:
-            self.browse_task = self.browser.submit(read_shared_files, self.client, self.host,
-                                                   self.port, self.browse_cancel)
-        elif self.managed:
-            self.browse_task = self.browser.submit(self.managed.list,
-                                                   directory or self.remote_directory,
-                                                   self.browse_cancel)
-        else:
-            self.begin_connection()
-
-    def begin_connection(self):
-        if self.direct:
-            self.list_remote()
-            return
-        self.remote_status = f"{self.host} (SSH login)"
-        self.render()
-        self.managed = RemoteSession(self.host, self.port, self.server_binary, self.client_binary)
-        curses.def_prog_mode()
-        curses.endwin()
-        try:
-            self.managed.authenticate()
-        except (OSError, subprocess.CalledProcessError) as error:
-            self.stop_remote()
-            self.remote_status = f"{self.host} (SSH login failed)"
-            self.log(f"SSH login to {self.host} failed: {error}")
-            return
-        finally:
-            curses.reset_prog_mode()
-            self.screen.clearok(True)
-
-        self.browse_cancel.clear()
-        self.starting = True
-        self.remote_status = f"{self.host} (opening SFTP directory)"
-        self.browse_task = self.browser.submit(self.managed.connect, self.remote_directory,
-                                               self.browse_cancel)
-
-    def stop_remote(self):
-        if not self.managed:
-            return
-        managed, self.managed = self.managed, None
-        try:
-            managed.close()
-        except (OSError, RuntimeError) as error:
-            self.log(f"Could not close SSH session to {managed.target}: {error}")
-
-    def remote_caption(self):
-        if self.direct:
-            return f"{self.host}:{self.port}"
-        return f"{self.host}  {self.remote_directory}"
-
-    def show_remote_entries(self):
-        entries = [entry for entry in self.remote_entries
-                   if self.show_hidden or not entry.name.startswith(".")]
-        if self.remote_directory != "/":
-            entries.insert(0, FileEntry("..", 0, True))
-        self.remote.replace(entries)
-
-    def finish_browse(self):
-        if not self.browse_task or not self.browse_task.done():
-            return
-        try:
-            result = self.browse_task.result()
-            if self.direct:
-                self.remote.replace(result)
-            else:
-                directory, items = result
-                if directory != self.remote_directory:
-                    self.remote = Pane([])
-                    self.remote_directory = directory
-                    self.config_dirty = True
-                self.remote_entries = sorted(
-                    (FileEntry(*item) for item in items),
-                    key=lambda entry: (not entry.directory, entry.name.casefold(), entry.name),
-                )
-                self.show_remote_entries()
-            self.remote_status = self.remote_caption()
-            if self.starting:
-                self.log(f"Connected to {self.host} over SFTP")
-        except (OSError, ValueError, RuntimeError) as error:
-            self.log(f"Could not browse {self.host}: {error}")
-            if self.starting:
-                self.stop_remote()
-                self.remote_status = f"{self.host} (connection failed)"
-            else:
-                self.remote_status = self.remote_caption() + " (listing failed)"
-        finally:
-            self.browse_task = None
-            self.starting = False
-
-    def poll_tasks(self, start_next=True):
-        self.finish_browse()
-        if self.transfer_task and self.transfer_task.done():
-            job = self.active_transfer
-            try:
-                details = self.transfer_task.result()
-                job.status = "Done"
-                verb = "Downloaded" if job.direction == "Get" else "Uploaded"
-                self.log(f"{verb} {job.entry.name} to {job.destination}", details)
-                if job.direction == "Get":
-                    self.scan_local(self.local_dir)
-                elif str(PurePosixPath(job.remote).parent) == self.remote_directory:
-                    self.refresh_needed = True
-            except (OSError, ValueError, RuntimeError) as error:
-                job.status = "Cancelled" if self.cancel.is_set() else "Failed"
-                summary = str(error).splitlines()[0] if str(error) else "Unknown error"
-                self.log(f"{job.status} {job.direction} {job.entry.name}: {summary}", str(error))
-            self.transfer_task = self.active_transfer = None
-
-        if not start_next:
-            return
-        if self.refresh_needed and not self.browse_task:
-            self.refresh_needed = False
-            self.list_remote()
-        if self.transfer_task:
-            return
-        for job in self.queue:
-            if job.status != "Queued":
-                continue
-            job.status = "Receiving" if job.direction == "Get" else "Sending"
-            self.cancel.clear()
-            self.active_transfer = job
-            self.log(f"{job.direction} {job.entry.name} → {job.destination}")
-            if job.direction == "Get":
-                self.transfer_task = self.worker.submit(
-                    download_file, self.client, job, self.managed, self.host, self.port, self.cancel)
-            else:
-                self.transfer_task = self.worker.submit(
-                    self.managed.upload, job.local, PurePosixPath(job.remote),
-                    job.entry.size, self.local_server, self.cancel)
-            break
-
-    def enqueue(self):
-        if self.focus == 2:
-            return
-        entry = (self.remote if self.focus == 1 else self.local).current
-        if entry is None or entry.directory:
-            self.log("Select a file to transfer")
-            return
-        if self.focus == 1:
-            basename = entry.name.rsplit("/", 1)[-1]
-            if basename in ("", ".", ".."):
-                self.log("The remote file has no usable local filename")
-                return
-            local = self.local_dir / basename
-            if os.path.lexists(local):
-                self.log(f"Destination already exists: {local}")
-                return
-            remote = (str(PurePosixPath(self.remote_directory) / entry.name)
-                      if self.managed else entry.name)
-            direction = "Get"
-        else:
-            if not self.managed or self.starting:
-                self.log("Connect over SSH before queuing an upload")
-                return
-            try:
-                local = (self.local_dir / entry.name).resolve(strict=True)
-            except (OSError, RuntimeError) as error:
-                self.log(f"Could not resolve local file: {error}")
-                return
-            remote = str(PurePosixPath(self.remote_directory) / entry.name)
-            direction = "Put"
-        if self.managed:
-            try:
-                transfer_name(entry.name)
-            except ValueError as error:
-                self.log(str(error))
-                return
-        job = Transfer(direction, entry, local, remote)
-        active = ("Queued", "Receiving", "Sending")
-        if any(item.direction == direction and item.destination == job.destination and
-               item.status in active for item in self.queue):
-            self.log(f"Destination already queued: {job.destination}")
-            return
-        self.queue.append(job)
-        self.queue_offset = 0
-        self.log(f"Queued {direction} {entry.name}")
-
     def prompt(self, label, default):
         value = default
         replace = True
@@ -592,103 +133,294 @@ class FileManager:
                 value = key if replace else value + key
                 replace = False
 
+    def authenticate_terminal(self):
+        self.render()
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            super().authenticate_terminal()
+        finally:
+            curses.reset_prog_mode()
+            self.screen.clearok(True)
+
     def connect(self):
-        if self.browse_task or self.transfer_task:
-            self.log("Wait for the current operation to finish, or press F8 to cancel it")
+        if self.busy:
+            self.log("Wait for transfers and browsing to finish before changing the connection")
             return
-        label = "Server host" if self.direct else "SSH target (user@host or alias)"
-        host = self.prompt(f"{label} (Esc cancels) ", self.host)
-        if not host:
+        if self.direct:
+            host = self.prompt("Server host (Esc cancels) ", self.host)
+            if host is not None:
+                port = self.prompt("Tsunami port (Esc cancels) ", str(self.port))
+                if port is not None:
+                    self.connect_to(host, port)
             return
-        port = self.prompt("TCP port (Esc cancels) ", str(self.port))
-        if port is None:
-            return
-        if not port.isascii() or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
-            self.log("Port must be between 1 and 65535")
-            return
-        if not self.direct:
-            directory = self.prompt("Remote directory (relative to home or absolute) ",
-                                    self.remote_directory)
-            if not directory:
+        self.select_server()
+
+    def server_fields(self, connection):
+        values = []
+        for title, default in (
+            ("Host or SSH alias", connection.host),
+            ("SSH username (blank uses SSH default)", connection.username),
+            ("SSH port (blank uses SSH default)", str(connection.ssh_port or "")),
+            ("Tsunami port", str(connection.tsunami_port)),
+            ("Start directory (blank uses home)", connection.remote_directory),
+        ):
+            value = self.prompt(f"{title} ", default)
+            if value is None:
+                return None
+            values.append(value)
+        return Connection.from_fields(*values)
+
+    def select_server(self):
+        try:
+            profiles = self.profiles.load()
+        except (OSError, ValueError) as error:
+            self.log(f"Could not read saved servers: {error}")
+            profiles = {}
+        position = 0
+        while True:
+            names = [None, *sorted(profiles, key=str.casefold)]
+            position = min(position, len(names) - 1)
+            self.render()
+            height, width = self.screen.getmaxyx()
+            if height < 12 or width < 48:
                 return
-            if directory == "~":
-                directory = "."
-            self.remote_directory = (directory[2:] if directory.startswith("~/") else directory) or "."
-        self.stop_remote()
-        self.host, self.port = host, int(port)
-        self.config_dirty = True
-        self.remote.replace([])
-        self.remote_entries = []
-        self.save_config()
-        self.begin_connection()
+            count = height - 5
+            start = max(0, position - count + 1)
+            draw(self.screen, 1, 0, " Saved servers".ljust(width), width, self.header_style)
+            for row in range(count):
+                index = start + row
+                text = ""
+                if index < len(names):
+                    name = names[index]
+                    text = f" {name}  ·  {profiles[name].target}" if name is not None else " New connection"
+                style = self.selection_style if index == position else self.header_style
+                draw(self.screen, row + 2, 0, fit(text, width, pad=True), width, style)
+            draw(self.screen, height - 3, 0,
+                 " Enter Connect   E Edit   D Delete   Esc Back".ljust(width), width, self.header_style)
+            self.screen.refresh()
+            key = self.screen.getch()
+            name = names[position]
+            if key in (27, curses.KEY_F2, curses.KEY_F10):
+                return
+            if key in (curses.KEY_UP, curses.KEY_DOWN):
+                position = (position + (1 if key == curses.KEY_DOWN else -1)) % len(names)
+            elif key in (ord("d"), ord("D")) and name is not None:
+                if self.prompt(f"Type {name} to delete it ", "") == name:
+                    try:
+                        self.profiles.delete(name)
+                        profiles = self.profiles.load()
+                    except (OSError, ValueError) as error:
+                        self.log(f"Could not delete profile: {error}")
+                    else:
+                        self.log(f"Deleted {name}")
+            elif key in (10, 13, curses.KEY_ENTER) and name is not None:
+                self.marks[1].clear()
+                self.connect_server(profiles[name])
+                return
+            elif (key in (10, 13, curses.KEY_ENTER) and name is None
+                  or key in (ord("e"), ord("E")) and name is not None):
+                default = profiles[name] if name is not None else Connection(
+                    self.host, self.username, self.ssh_port, self.port, self.remote_directory)
+                try:
+                    settings = self.server_fields(default)
+                    if settings is None:
+                        continue
+                    caption = "Profile name " if name is not None else "Save as (blank connects once) "
+                    new_name = self.prompt(caption, name or "")
+                    if new_name is None:
+                        continue
+                    if new_name or name is not None:
+                        new_name = self.profiles.save(new_name, settings, name)
+                        profiles = self.profiles.load()
+                        self.log(f"Saved {new_name}")
+                except (OSError, ValueError) as error:
+                    self.log(str(error))
+                    continue
+                if name is None:
+                    self.marks[1].clear()
+                    self.connect_server(settings)
+                    return
 
-    def draw_files(self, pane, title, row_count, col, width, focused):
-        style = self.header_style | (curses.A_BOLD if focused else 0)
-        draw(self.screen, 0, col, fit(title, width, pad=True), width, style)
-        draw(self.screen, 1, col, "Name", width, curses.A_BOLD)
-        draw(self.screen, 1, col + width - 12, "Size", 12, curses.A_BOLD)
+    def pane(self):
+        return self.remote if self.focus else self.local
+
+    def activate(self):
+        if self.drawer:
+            self.drawer = None
+            return
+        entry = self.pane().current
+        if entry and entry.directory:
+            self.open_directory(bool(self.focus), entry)
+        elif entry and self.focus:
+            self.enqueue(True, entry)
+
+    def copy(self):
+        if self.drawer:
+            return
+        pane = self.pane()
+        marked = [entry for entry in pane.entries if entry.name in self.marks[self.focus]]
+        for entry in marked or [pane.current]:
+            self.enqueue(bool(self.focus), entry)
+
+    def mark(self):
+        pane = self.pane()
+        if self.drawer or not pane.current or pane.current.directory:
+            return
+        marks = self.marks[self.focus]
+        name = pane.current.name
+        if name in marks:
+            marks.remove(name)
+        else:
+            marks.add(name)
+        pane.move(1)
+
+    def toggle_drawer(self, name):
+        self.drawer = None if self.drawer == name else name
+        self.log_offset = self.queue_offset = 0
+
+    def draw_files(self, pane, path, col, width, edge, side):
+        focused = self.focus == side and not self.drawer
+        screen = self.screen
+        screen.hline(1, col + 1, curses.ACS_HLINE, width - 2)
+        screen.hline(edge, col + 1, curses.ACS_HLINE, width - 2)
+        for position, top, bottom in ((col, curses.ACS_ULCORNER, curses.ACS_LLCORNER),
+                                     (col + width - 1, curses.ACS_URCORNER, curses.ACS_LRCORNER)):
+            screen.addch(1, position, top)
+            screen.vline(2, position, curses.ACS_VLINE, edge - 2)
+            screen.addch(edge, position, bottom)
+
+        title_style = self.header_style if focused else curses.A_BOLD
+        title = f" {'Local' if side == 0 else 'Remote'}  {path} "
+        draw(screen, 1, col + 2, title, width - 4, title_style)
+        draw(screen, 2, col + 2, "Name", width - 15, curses.A_BOLD)
+        draw(screen, 2, col + width - 12, "Size".rjust(10), 10, curses.A_BOLD)
+        count = edge - 4
         pane.offset = min(pane.offset, pane.selected)
-        pane.offset = max(pane.offset, pane.selected - row_count + 1)
-        for row, entry in enumerate(pane.entries[pane.offset:pane.offset + row_count], 2):
-            selected = row - 2 + pane.offset == pane.selected
+        pane.offset = max(pane.offset, pane.selected - count + 1)
+        marked = self.marks[side]
+        for row, entry in enumerate(pane.entries[pane.offset:pane.offset + count], 3):
+            selected = row - 3 + pane.offset == pane.selected
             style = self.directory_style if entry.directory else curses.A_NORMAL
+            if entry.name in marked:
+                style |= curses.A_BOLD
             if selected and focused:
-                style = self.selection_style
-            name = entry.name + "/" if entry.directory else entry.name
+                style |= self.selection_style
+            prefix = "/" if entry.directory else ("*" if entry.name in marked else " ")
             size = "<DIR>" if entry.directory else file_size(entry.size)
-            draw(self.screen, row, col, fit(name, width - 12, pad=True), width - 12, style)
-            draw(self.screen, row, col + width - 12, size.rjust(12), 12, style)
+            draw(screen, row, col + 1, fit(f"{prefix} {entry.name}", width - 13, pad=True),
+                 width - 13, style)
+            draw(screen, row, col + width - 12, size.rjust(11), 11, style)
+        current = pane.current
+        if marked:
+            summary = f" {len(marked)} marked "
+        elif current:
+            summary = f" {current.name} " if current.directory else f" {current.name}  {file_size(current.size)} "
+        else:
+            summary = " Empty " if side == 0 else ""
+        draw(screen, edge - 1, col + 2, summary, width - 4)
 
-    def draw_log_line(self, row, line, width):
-        prefix = line.timestamp + "  "
-        draw(self.screen, row, 0, prefix, width, self.timestamp_style)
-        message = ("    " if line.detail else "") + line.message
-        draw(self.screen, row, len(prefix), message, width - len(prefix))
+    def draw_drawer(self, top, rows, width):
+        if self.drawer == "Log":
+            end = len(self.messages) - self.log_offset
+            lines = list(self.messages)[max(0, end - rows):end]
+            for row, line in enumerate(lines, top + 1):
+                prefix = line.timestamp + "  "
+                draw(self.screen, row, 0, prefix, width, self.timestamp_style)
+                message = ("    " if line.detail else "") + line.message
+                draw(self.screen, row, len(prefix), message, width - len(prefix))
+        else:
+            jobs = list(reversed(self.queue))
+            jobs.sort(key=lambda job: job.status not in ("Queued", "Receiving", "Sending"))
+            for row, job in enumerate(jobs[self.queue_offset:self.queue_offset + rows], top + 1):
+                draw(self.screen, row, 0,
+                     f" {job.direction}  {job.status:<10} {file_size(job.entry.size):>10}  {job.entry.name}",
+                     width)
+            if not jobs:
+                draw(self.screen, top + 1, 0, " No transfers yet", width)
+        draw(self.screen, top, 0, f" {self.drawer}  ·  Esc closes".ljust(width), width, self.header_style)
 
     def render(self):
         self.screen.erase()
         height, width = self.screen.getmaxyx()
         if height < 12 or width < 48:
-            draw(self.screen, 0, 0, "Enlarge terminal (48 columns x 12 rows). F10 quits.", width - 1)
+            draw(self.screen, 0, 0, "Enlarge terminal (48 columns × 12 rows). F10 quits.", width - 1)
             self.screen.refresh()
             return
+        paths = (self.local_dir, (self.ssh_target, self.ssh_port, self.remote_directory))
+        if self.pane_paths is not None:
+            for side, path in enumerate(paths):
+                if path != self.pane_paths[side]:
+                    self.marks[side].clear()
+        self.pane_paths = paths
+        for side, pane in enumerate((self.local, self.remote)):
+            if self.marks[side]:
+                self.marks[side].intersection_update(entry.name for entry in pane.entries)
         split = width // 2
-        bottom = height - max(6, height // 3)
-        self.draw_files(self.local, f" Local  {self.local_dir}", bottom - 2, 0, split, self.focus == 0)
-        self.draw_files(self.remote, f" Remote  {self.remote_status}", bottom - 2, split + 1,
-                        width - split - 1, self.focus == 1)
-        self.screen.vline(0, split, curses.ACS_VLINE, bottom)
-        pending = sum(item.status == "Queued" for item in self.queue)
-        label = f" Transfers ({pending} queued) / Log"
-        if self.logs_visible:
-            label = " Log / Transfers"
-        bottom_header = self.header_style | (curses.A_BOLD if self.focus == 2 else 0)
-        draw(self.screen, bottom, 0, label.ljust(width), width, bottom_header)
-        rows = height - bottom - 2
-        entries = list(self.messages)
-        if self.logs_visible:
-            end = len(entries) - self.log_offset
-            queues = []
-            logs = entries[max(0, end - rows):end]
+        drawer_rows = max(3, height // 3) if self.drawer else 0
+        edge = height - 3 - drawer_rows
+        draw(self.screen, 0, 0, " Left   Files   Commands   Options   Right ".ljust(width),
+             width, self.header_style)
+        self.draw_files(self.local, str(self.local_dir), 0, split, edge, 0)
+        self.draw_files(self.remote, self.remote_status, split, width - split, edge, 1)
+        if self.drawer:
+            self.draw_drawer(edge + 1, drawer_rows, width)
         else:
-            waiting = [item for item in self.queue if item.status in ("Receiving", "Sending", "Queued")]
-            finished = [item for item in self.queue if item.status not in ("Receiving", "Sending", "Queued")]
-            limit = max(1, rows - 1)
-            ordered = waiting + list(reversed(finished))
-            start = min(self.queue_offset, max(0, len(ordered) - limit))
-            visible = ordered[start:start + limit]
-            queues = [f"{item.direction}  {item.status:<10} {file_size(item.entry.size):>12}  {item.entry.name}"
-                      for item in visible]
-            summaries = [line for line in entries if not line.detail]
-            logs = summaries[-(rows - len(queues)):]
-        for row, line in enumerate(queues, bottom + 1):
-            draw(self.screen, row, 0, line, width)
-        for row, line in enumerate(logs, bottom + 1 + len(queues)):
-            self.draw_log_line(row, line, width)
-        draw(self.screen, height - 1, 0,
-             "F2 Connect F4 Theme F5 Copy F6 Refresh F7 Log F8 Cancel F10 Quit Tab Pane . Hidden",
-             width - 1, self.header_style)
+            pending = sum(job.status == "Queued" for job in self.queue)
+            latest = next((line.message for line in reversed(self.messages) if not line.detail), "")
+            status = f" {pending} queued"
+            if latest:
+                status += f"   ·   {latest}"
+            draw(self.screen, height - 2, 0, status, width)
+        keys = ((2, "Connect"), (3, "Queue"), (4, "Theme"), (5, "Copy"), (6, "Refresh"),
+                (7, "Log"), (8, "Cancel"), (9, "Menu"), (10, "Quit"))
+        if width < 76:
+            keys = tuple(item for item in keys if item[0] in (2, 5, 7, 9, 10))
+        for index, (number, label) in enumerate(keys):
+            col = index * width // len(keys)
+            size = (index + 1) * width // len(keys) - col
+            number = str(number)
+            draw(self.screen, height - 1, col, number, len(number), curses.A_BOLD)
+            draw(self.screen, height - 1, col + len(number), label.ljust(size - len(number)),
+                 size - len(number), self.header_style)
         self.screen.refresh()
+
+    def menu(self):
+        menus = (
+            (("Left", 0), (("Focus local", curses.KEY_LEFT), ("Refresh", curses.KEY_F6))),
+            (("Files", 8), (("Open", 10), ("Mark file", curses.KEY_IC), ("Copy", curses.KEY_F5))),
+            (("Commands", 16), (("Connect", curses.KEY_F2), ("Transfer queue", curses.KEY_F3),
+                                ("Transfer log", curses.KEY_F7), ("Cancel operation", curses.KEY_F8),
+                                ("Quit", curses.KEY_F10))),
+            (("Options", 27), (("Cycle theme", curses.KEY_F4), ("Toggle hidden", ord(".")))),
+            (("Right", 37), (("Focus remote", curses.KEY_RIGHT), ("Refresh", curses.KEY_F6))),
+        )
+        choice, item = 0, 0
+        while True:
+            self.poll_tasks()
+            self.render()
+            height, width = self.screen.getmaxyx()
+            if height < 12 or width < 48:
+                return -1
+            (title, col), actions = menus[choice]
+            col = min(col, width - 21)
+            draw(self.screen, 0, col, f" {title} ", 20, self.selection_style)
+            for index, (name, _) in enumerate(actions):
+                style = self.selection_style if index == item else self.header_style
+                draw(self.screen, index + 1, col, f" {name}".ljust(20), 20, style)
+            self.screen.refresh()
+            key = self.screen.getch()
+            if key in (27, curses.KEY_F9):
+                return -1
+            if key == curses.KEY_F10:
+                return key
+            if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                choice = (choice + (1 if key == curses.KEY_RIGHT else -1)) % len(menus)
+                item = 0
+            elif key in (curses.KEY_UP, curses.KEY_DOWN):
+                item = (item + (1 if key == curses.KEY_DOWN else -1)) % len(actions)
+            elif key in (10, 13, curses.KEY_ENTER):
+                return actions[item][1]
 
     def run(self):
         try:
@@ -698,114 +430,68 @@ class FileManager:
         self.apply_theme()
         self.screen.keypad(True)
         self.screen.timeout(120)
-        self.scan_local(self.local_dir)
-        with ThreadPoolExecutor(max_workers=1) as self.worker, \
-             ThreadPoolExecutor(max_workers=1) as self.browser:
-            try:
-                if self.direct:
-                    self.list_remote()
-                self.event_loop()
-            finally:
-                self.cancel.set()
-                self.browse_cancel.set()
-                self.worker.shutdown(wait=True)
-                self.browser.shutdown(wait=True)
-                for item in self.queue:
-                    if item.status == "Queued":
-                        item.status = "Cancelled"
-                        self.log(f"Cancelled queued file {item.entry.name}")
-                self.poll_tasks(start_next=False)
-                self.stop_remote()
-                self.save_config()
+        self.start()
+        try:
+            self.event_loop()
+        finally:
+            self.close()
 
     def event_loop(self):
         while True:
             self.poll_tasks()
             self.render()
             key = self.screen.getch()
-            pane = self.local if self.focus == 0 else self.remote
-            page = max(1, self.screen.getmaxyx()[0] // 2)
+            if key == curses.KEY_F9:
+                key = self.menu()
             if key in (curses.KEY_F10, ord("q")):
                 return
-            if key in (9, curses.KEY_LEFT, curses.KEY_RIGHT):
-                self.focus = (self.focus + 1) % 3 if key == 9 else int(key == curses.KEY_RIGHT)
+            if key in (9, curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT):
+                self.drawer = None
+                self.focus = 1 - self.focus if key in (9, curses.KEY_BTAB) else int(key == curses.KEY_RIGHT)
             elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+                page = max(1, self.screen.getmaxyx()[0] // (3 if self.drawer else 2))
                 amount = {curses.KEY_UP: -1, curses.KEY_DOWN: 1,
                           curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page}[key]
-                if self.focus == 2 and self.logs_visible:
-                    self.log_offset = max(0, min(len(self.messages) - 1, self.log_offset - amount))
-                elif self.focus == 2:
-                    rows = max(6, self.screen.getmaxyx()[0] // 3) - 3
-                    self.queue_offset = max(0, min(len(self.queue) - rows, self.queue_offset + amount))
+                if self.drawer == "Log":
+                    self.log_offset = max(0, min(len(self.messages) - page, self.log_offset - amount))
+                elif self.drawer == "Queue":
+                    self.queue_offset = max(0, min(len(self.queue) - page, self.queue_offset + amount))
                 else:
-                    pane.move(amount)
-            elif key in (curses.KEY_HOME, curses.KEY_END) and self.focus < 2:
+                    self.pane().move(amount)
+            elif key in (curses.KEY_HOME, curses.KEY_END) and not self.drawer:
+                pane = self.pane()
                 pane.move(-len(pane.entries) if key == curses.KEY_HOME else len(pane.entries))
             elif key in (10, 13, curses.KEY_ENTER):
-                if self.focus == 0 and pane.current and pane.current.directory:
-                    self.scan_local((self.local_dir / pane.current.name).resolve())
-                elif self.focus == 1 and pane.current:
-                    if pane.current.directory:
-                        directory = PurePosixPath(self.remote_directory)
-                        target = directory.parent if pane.current.name == ".." else directory / pane.current.name
-                        self.list_remote(str(target))
-                    else:
-                        self.enqueue()
+                self.activate()
+            elif key == curses.KEY_IC:
+                self.mark()
+            elif key == 27:
+                self.drawer = None
             elif key == curses.KEY_F2 and self.screen.getmaxyx()[0] >= 3:
                 self.connect()
+            elif key == curses.KEY_F3:
+                self.toggle_drawer("Queue")
             elif key == curses.KEY_F4:
                 self.cycle_theme()
             elif key == curses.KEY_F5:
-                self.enqueue()
+                self.copy()
             elif key == curses.KEY_F6:
-                self.scan_local(self.local_dir)
-                self.list_remote()
+                self.refresh()
             elif key == curses.KEY_F7:
-                self.logs_visible = not self.logs_visible
-                self.focus = 2
-                self.log_offset = 0
+                self.toggle_drawer("Log")
             elif key == curses.KEY_F8:
-                if self.transfer_task:
-                    self.cancel.set()
-                else:
-                    self.browse_cancel.set()
+                self.cancel_operation()
             elif key == ord("."):
-                self.show_hidden = not self.show_hidden
-                self.config_dirty = True
-                self.scan_local(self.local_dir)
-                if self.managed and not self.starting:
-                    self.show_remote_entries()
-
-
-def handle_termination(signum, frame):
-    raise KeyboardInterrupt
+                self.toggle_hidden()
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client", help="path to the built tsunami client")
-    parser.add_argument("--server-binary", type=Path, help="local Linux tsunamid binary to upload")
-    parser.add_argument("--remote-client-binary", type=Path, help="local Linux tsunami receiver to upload")
-    parser.add_argument("--direct", action="store_true",
-                        help="connect directly to an already-running Tsunami server")
-    args = parser.parse_args()
-    root = Path(__file__).resolve().parent
-    adjacent = root / "client" / "tsunami"
-    local_server = root / "server" / "tsunamid"
-    server_binary = (args.server_binary or local_server).resolve()
-    client = args.client or (str(adjacent) if adjacent.is_file() else shutil.which("tsunami"))
-    if not client or not os.access(client, os.X_OK):
-        parser.error("Build the Tsunami client first or supply its path with --client")
-    client_binary = (args.remote_client_binary or Path(client)).resolve()
-    config_dir = Path.home() / ".config" / "tsunami-ng"
+    parser, options = launch_options(__doc__)
     try:
-        config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         signal.signal(signal.SIGTERM, handle_termination)
-        curses.wrapper(lambda screen: FileManager(screen, str(Path(client).resolve()), config_dir,
-                                                   local_server, server_binary, client_binary,
-                                                   args.direct).run())
+        curses.wrapper(lambda screen: TerminalManager(screen, *options).run())
     except (OSError, curses.error) as error:
-        parser.exit(1, f"tsunami-ng: {error}\n")
+        parser.exit(1, f"{parser.prog}: {error}\n")
     except KeyboardInterrupt:
         return 130
     return 0

@@ -276,6 +276,7 @@ int command_dir(command_t *command, ttp_session_t *session)
  *------------------------------------------------------------------------*/
 int command_get(command_t *command, ttp_session_t *session)
 {
+    const int udp_idle_seconds = 8;
     u_char         *datagram = NULL;            /* the buffer (in ring) for incoming blocks       */
     u_char         *local_datagram = NULL;      /* the local temp space for incoming block        */
     u_int32_t       this_block = 0;             /* the block number for the block just received   */
@@ -409,7 +410,7 @@ int command_get(command_t *command, ttp_session_t *session)
     if (ttp_open_port(session) < 0)
 	return warn("Creation of data socket failed");
     if (session->parameter->file_manager) {
-        struct timeval idle = {15, 0};
+        struct timeval idle = {udp_idle_seconds, 0};
         if (setsockopt(xfer->udp_fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle)) < 0)
             return warn("Could not set the Tsunami UDP idle timeout");
     }
@@ -463,8 +464,12 @@ int command_get(command_t *command, ttp_session_t *session)
       /* try to receive a datagram */
       status = recvfrom(xfer->udp_fd, local_datagram, 6 + session->parameter->block_size, 0, NULL, 0);
       if (status < 0) {
-          if (session->parameter->file_manager && (errno == EAGAIN || errno == EWOULDBLOCK))
-              error("No Tsunami UDP packets received for 15 seconds");
+          if (session->parameter->file_manager && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+              char message[MAX_ERROR_MESSAGE];
+              snprintf(message, sizeof(message), "No Tsunami UDP packets received for %d seconds",
+                       udp_idle_seconds);
+              error(message);
+          }
           warn("UDP data transmission error");
           printf("Apparently frozen transfer, trying to do retransmit request\n");
           if (ttp_repeat_retransmit(session) < 0) {  /* repeat our requests */

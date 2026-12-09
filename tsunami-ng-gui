@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""Desktop file manager for the Tsunami UDP client."""
+import os
+from pathlib import Path, PurePosixPath
+import signal
+import sys
+
+from tsunami_manager import FileManager, file_size, launch_options, printable
+from tsunami_profiles import Connection
+
+try:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, GObject, Gtk, Pango
+except (ImportError, ValueError) as error:
+    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        launch_options(__doc__)
+    raise SystemExit(f"tsunami-ng-gui: GTK 3 and PyGObject are required ({error})") from None
+
+
+STYLE = b"""
+window.tsunami { background: #eef2f5; color: #213348; }
+.tsunami .brand { background: #182c40; padding: 14px 18px; }
+.tsunami .wordmark { color: #f4f8fc; font-size: 19px; font-weight: bold; }
+.tsunami .connection-status { color: #d4e5f2; }
+.tsunami .connect-strip { background: #f8fafc; padding: 10px 14px; }
+.tsunami .panel-header { background: #e3ebf2; padding: 6px 9px; }
+.tsunami .panel-title { color: #233c52; font-weight: bold; }
+.tsunami .path-bar { background: #f6f8fa; padding: 5px; }
+.tsunami .status-bar { color: #39546a; padding: 5px 12px; }
+.tsunami .profile-list row { padding: 8px 10px; }
+.tsunami button.primary { background: #126e71; color: #fff; font-weight: bold; }
+.tsunami button.primary:hover { background: #0e585c; }
+.tsunami button.primary:disabled { background: #d5e0e4; color: #486071; }
+.tsunami treeview.view:selected { background: #246b77; color: #fff; }
+"""
+
+
+def label(text, style=None):
+    widget = Gtk.Label(label=text, xalign=0)
+    if style:
+        widget.get_style_context().add_class(style)
+    return widget
+
+
+def button(text, action, icon=None):
+    widget = Gtk.Button(label=text)
+    if icon:
+        widget.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+        widget.set_always_show_image(True)
+    widget.connect("clicked", lambda _: action())
+    return widget
+
+
+def scrolled(child):
+    window = Gtk.ScrolledWindow()
+    window.set_shadow_type(Gtk.ShadowType.IN)
+    window.add(child)
+    return window
+
+
+def text_column(view, title, index, width=None):
+    renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+    column = Gtk.TreeViewColumn(title, renderer, text=index)
+    column.set_resizable(True)
+    if width:
+        column.set_min_width(width)
+    view.append_column(column)
+    return column
+
+
+class SitePane:
+    def __init__(self, manager, remote):
+        self.manager, self.remote = manager, remote
+        self.shared_files = remote and manager.direct
+        self.entries = None
+        self.current_path = None
+        self.paths = {}
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        title = Gtk.Box(spacing=8)
+        title.get_style_context().add_class("panel-header")
+        title.pack_start(label("Remote site" if remote else "Local site", "panel-title"), True, True, 0)
+        self.transfer = button("Download" if remote else "Upload", self.copy,
+                               "go-down-symbolic" if remote else "go-up-symbolic")
+        self.transfer.set_sensitive(False)
+        title.pack_end(self.transfer, False, False, 0)
+        self.widget.pack_start(title, False, False, 0)
+
+        self.path = None
+        if not self.shared_files:
+            path_bar = Gtk.Box(spacing=5)
+            path_bar.get_style_context().add_class("path-bar")
+            self.up = button("Up", self.parent, "go-up-symbolic")
+            self.path = Gtk.Entry()
+            self.path.set_placeholder_text("Connect to browse remote files" if remote else "Local directory")
+            self.path.connect("activate", lambda entry: self.navigate(entry.get_text()))
+            path_bar.pack_start(self.up, False, False, 0)
+            path_bar.pack_start(self.path, True, True, 0)
+            self.widget.pack_start(path_bar, False, False, 0)
+
+        files = Gtk.ListStore(str, str, str, str, object, GObject.TYPE_UINT64)
+        self.files = Gtk.TreeView(model=files, enable_search=True, search_column=1)
+        self.icon_column(self.files, "Name", 0, 1).set_sort_column_id(1)
+        text_column(self.files, "Size", 2, 88).set_sort_column_id(5)
+        text_column(self.files, "Type", 3, 80).set_sort_column_id(3)
+        self.files.set_tooltip_column(1)
+        selection = self.files.get_selection()
+        selection.set_mode(Gtk.SelectionMode.MULTIPLE)
+        selection.connect("changed", lambda _: self.update_controls())
+        self.files.connect("row-activated", self.open_file)
+        file_area = scrolled(self.files)
+        file_area.set_min_content_height(115)
+
+        if self.shared_files:
+            self.widget.pack_start(file_area, True, True, 0)
+        else:
+            self.folders = Gtk.TreeView(model=Gtk.TreeStore(str, str), headers_visible=False)
+            self.icon_column(self.folders, "", 0, 1)
+            self.folders.connect("row-activated", self.open_folder)
+            folder_area = scrolled(self.folders)
+            folder_area.set_min_content_height(84)
+            split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, wide_handle=True)
+            split.pack1(folder_area, resize=False, shrink=False)
+            split.pack2(file_area, resize=True, shrink=False)
+            split.set_position(120)
+            self.widget.pack_start(split, True, True, 0)
+        self.update_controls()
+
+    @staticmethod
+    def icon_column(view, title, icon_index, name_index):
+        column = Gtk.TreeViewColumn(title)
+        icon = Gtk.CellRendererPixbuf(xpad=5)
+        name = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+        column.pack_start(icon, False)
+        column.add_attribute(icon, "icon-name", icon_index)
+        column.pack_start(name, True)
+        column.add_attribute(name, "text", name_index)
+        column.set_expand(True)
+        view.append_column(column)
+        return column
+
+    def selected(self):
+        model, paths = self.files.get_selection().get_selected_rows()
+        return [model[path][4] for path in paths]
+
+    def update_controls(self):
+        manager = self.manager
+        connected = manager.managed is not None and not manager.starting
+        nav = not self.remote or (connected and not manager.browse_task)
+        if self.path is not None:
+            self.path.set_sensitive(nav)
+            self.up.set_sensitive(nav and self.current_path is not None
+                                  and self.current_path.parent != self.current_path)
+        can_copy = connected or (self.remote and manager.direct)
+        self.transfer.set_sensitive(can_copy and any(not item.directory for item in self.selected()))
+
+    def show(self, entries, path):
+        if self.entries is not entries or self.current_path != path:
+            same_directory = path == self.current_path
+            selected = {entry.name for entry in self.selected()} if same_directory else set()
+            # Keep unsent edits in the address field while the same listing refreshes.
+            if self.path is not None and (not same_directory or self.entries is None):
+                self.path.set_text(printable(path) if path is not None else "")
+            self.entries, self.current_path = entries, path
+            files = self.files.get_model()
+            files.clear()
+            for entry in entries:
+                icon = "folder-symbolic" if entry.directory else "text-x-generic-symbolic"
+                row = files.append((icon, printable(entry.name), "" if entry.directory else file_size(entry.size),
+                                    "Folder" if entry.directory else "File", entry, entry.size))
+                if entry.name in selected:
+                    self.files.get_selection().select_iter(row)
+            if not self.shared_files:
+                self.show_folders(path, entries)
+        self.update_controls()
+
+    def show_folders(self, path, entries):
+        model = self.folders.get_model()
+        model.clear()
+        self.paths.clear()
+        if path is None:
+            return
+        node = None
+        for directory in [*reversed(path.parents), path]:
+            node = model.append(node, ("folder-symbolic", printable(directory.name or directory)))
+            self.paths[model.get_path(node).to_string()] = directory
+        current = model.get_path(node)
+        for entry in entries:
+            if entry.directory and entry.name != "..":
+                child = model.append(node, ("folder-symbolic", printable(entry.name)))
+                self.paths[model.get_path(child).to_string()] = path / entry.name
+        self.folders.expand_to_path(current)
+        self.folders.get_selection().select_path(current)
+        self.folders.scroll_to_cell(current, None, False, 0, 0)
+
+    def parent(self):
+        if self.current_path is not None:
+            self.navigate(self.current_path.parent)
+
+    def navigate(self, target):
+        if not target:
+            return
+        if self.remote:
+            if not self.manager.managed or self.manager.starting:
+                return
+            target = str(target)
+            if target == "~":
+                target = "."
+            elif target.startswith("~/"):
+                target = target[2:] or "."
+            self.manager.list_remote(target)
+        else:
+            try:
+                directory = Path(target).expanduser()
+                self.manager.scan_local((self.manager.local_dir / directory).resolve())
+            except (OSError, RuntimeError) as error:
+                self.manager.log(f"Could not open {target}: {error}")
+
+    def open_folder(self, _view, path, _column):
+        self.navigate(self.paths[path.to_string()])
+
+    def open_file(self, view, path, _column):
+        entry = view.get_model()[path][4]
+        if entry.directory:
+            self.manager.open_directory(self.remote, entry)
+        else:
+            self.manager.enqueue(self.remote, entry)
+
+    def copy(self):
+        for entry in self.selected():
+            if not entry.directory:
+                self.manager.enqueue(self.remote, entry)
+
+
+class ServerDialog:
+    CONNECT = 1
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.selected = None
+        self.dialog = Gtk.Dialog(title="Saved servers", transient_for=manager.window, modal=True)
+        self.dialog.get_style_context().add_class("tsunami")
+        self.dialog.set_default_size(680, 400)
+        self.dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        self.connect_button = self.dialog.add_button("Connect", self.CONNECT)
+        self.connect_button.get_style_context().add_class("primary")
+
+        body = self.dialog.get_content_area()
+        body.set_border_width(14)
+        body.set_spacing(10)
+        columns = Gtk.Box(spacing=14)
+        body.pack_start(columns, True, True, 0)
+
+        saved = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        saved.pack_start(label("Server profiles", "panel-title"), False, False, 0)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.get_style_context().add_class("profile-list")
+        self.list.set_placeholder(label("No saved servers"))
+        self.list.connect("row-selected", self.load_row)
+        server_list = scrolled(self.list)
+        server_list.set_size_request(220, 180)
+        saved.pack_start(server_list, True, True, 0)
+        actions = Gtk.Box(spacing=6)
+        actions.pack_start(button("New", self.new_profile, "list-add-symbolic"), False, False, 0)
+        self.delete_button = button("Delete", self.delete_profile, "edit-delete-symbolic")
+        actions.pack_start(self.delete_button, False, False, 0)
+        saved.pack_start(actions, False, False, 0)
+        columns.pack_start(saved, False, True, 0)
+
+        editor = Gtk.Grid(column_spacing=12, row_spacing=8, valign=Gtk.Align.START)
+        editor.attach(label("SSH connection", "panel-title"), 0, 0, 2, 1)
+        self.fields = {}
+        fields = (
+            ("name", "Profile name", "Test box"),
+            ("host", "Host or SSH alias", "Hostname or IP address"),
+            ("username", "SSH username", "Use SSH config or local username"),
+            ("ssh_port", "SSH port", "Use SSH config or port 22"),
+            ("tsunami_port", "Tsunami port", "46224"),
+            ("remote_directory", "Start directory", "Remote home"),
+        )
+        for row, (key, title, placeholder) in enumerate(fields, 1):
+            caption, entry = label(title), Gtk.Entry(hexpand=True, placeholder_text=placeholder)
+            caption.set_mnemonic_widget(entry)
+            editor.attach(caption, 0, row, 1, 1)
+            editor.attach(entry, 1, row, 1, 1)
+            self.fields[key] = entry
+        editor.attach(button("Save profile", self.save_profile, "document-save-symbolic"), 1, 7, 1, 1)
+        columns.pack_start(editor, True, True, 0)
+        self.message = label("")
+        self.message.set_line_wrap(True)
+        body.pack_end(self.message, False, False, 0)
+        self.new_profile()
+        try:
+            self.reload()
+        except (OSError, ValueError) as error:
+            self.message.set_text(str(error))
+
+    def reload(self, selected=None):
+        profiles = self.manager.profiles.load()
+        for row in self.list.get_children():
+            self.list.remove(row)
+        for name in sorted(profiles, key=str.casefold):
+            row = Gtk.ListBoxRow()
+            row.profile = name
+            row.connection = profiles[name]
+            details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            title = label(name, "panel-title")
+            target = label(row.connection.target)
+            for text in (title, target):
+                text.set_ellipsize(Pango.EllipsizeMode.END)
+                details.pack_start(text, False, False, 0)
+            row.add(details)
+            self.list.add(row)
+            if name == selected:
+                self.list.select_row(row)
+        self.list.show_all()
+
+    def load_row(self, _list, row):
+        if row is None:
+            return
+        self.selected = row.profile
+        self.delete_button.set_sensitive(True)
+        self.message.set_text("")
+        connection = row.connection
+        values = dict(name=row.profile, host=connection.host, username=connection.username,
+                      ssh_port=str(connection.ssh_port or ""), tsunami_port=str(connection.tsunami_port),
+                      remote_directory=connection.remote_directory)
+        for key, value in values.items():
+            self.fields[key].set_text(value)
+
+    def new_profile(self):
+        self.selected = None
+        self.list.unselect_all()
+        self.delete_button.set_sensitive(False)
+        self.message.set_text("")
+        values = self.manager.connection_fields()
+        for key, field in self.fields.items():
+            field.set_text(values.get(key, ""))
+        self.fields["name"].grab_focus()
+
+    def settings(self):
+        return Connection.from_fields(**{key: field.get_text() for key, field in self.fields.items()
+                                         if key != "name"})
+
+    def save_profile(self):
+        try:
+            name = self.manager.profiles.save(self.fields["name"].get_text(), self.settings(), self.selected)
+            self.reload(name)
+        except (OSError, ValueError) as error:
+            self.message.set_text(str(error))
+        else:
+            self.message.set_text(f"Saved {name}")
+
+    def delete_profile(self):
+        name = self.selected
+        if name is None:
+            return
+        confirm = Gtk.MessageDialog(transient_for=self.dialog, modal=True,
+                                    message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO,
+                                    text=f"Delete the saved profile {name!r}?")
+        confirm.set_default_response(Gtk.ResponseType.NO)
+        response = confirm.run()
+        confirm.destroy()
+        if response == Gtk.ResponseType.YES:
+            try:
+                self.manager.profiles.delete(name)
+                self.reload()
+                self.new_profile()
+                self.message.set_text(f"Deleted {name}")
+            except (OSError, ValueError) as error:
+                self.message.set_text(str(error))
+
+    def run(self):
+        try:
+            self.dialog.show_all()
+            while self.dialog.run() == self.CONNECT:
+                if self.manager.busy:
+                    self.message.set_text("Wait for transfers and browsing to finish before connecting")
+                    continue
+                try:
+                    settings = self.settings()
+                except ValueError as error:
+                    self.message.set_text(str(error))
+                else:
+                    self.manager.use_server(settings)
+                    return
+        finally:
+            self.dialog.destroy()
+
+
+class DesktopManager(FileManager):
+    askpass = Path(__file__).resolve()
+
+    def __init__(self, *options):
+        super().__init__(*options)
+        self.window = Gtk.Window(title="Tsunami NG")
+        self.window.set_default_size(1120, 790)
+        self.window.set_size_request(720, 590)
+        self.window.set_icon_name("folder-remote")
+        self.window.get_style_context().add_class("tsunami")
+        self.window.connect("delete-event", self.quit)
+        self.window.connect("key-press-event", self.keypress)
+        css = Gtk.CssProvider()
+        css.load_from_data(STYLE)
+        Gtk.StyleContext.add_provider_for_screen(self.window.get_screen(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.messages_shown = None
+        self.jobs_shown = None
+        self.closing = False
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.window.add(body)
+        brand = Gtk.Box(spacing=12)
+        brand.get_style_context().add_class("brand")
+        brand.pack_start(label("Tsunami NG", "wordmark"), False, False, 0)
+        self.connection = label("", "connection-status")
+        self.connection.set_ellipsize(Pango.EllipsizeMode.END)
+        brand.pack_end(self.connection, True, True, 0)
+        self.connection.set_xalign(1)
+        body.pack_start(brand, False, False, 0)
+        body.pack_start(self.connection_strip(), False, False, 0)
+
+        self.local_view, self.remote_view = SitePane(self, False), SitePane(self, True)
+        panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True)
+        panes.pack1(self.local_view.widget, resize=True, shrink=False)
+        panes.pack2(self.remote_view.widget, resize=True, shrink=False)
+        self.browser_split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, wide_handle=True)
+        self.browser_split.pack1(panes, resize=True, shrink=False)
+        self.browser_split.pack2(self.transfer_panel(), resize=False, shrink=False)
+        body.pack_start(self.browser_split, True, True, 0)
+
+        self.status = label("", "status-bar")
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        body.pack_start(self.status, False, False, 0)
+        self.window.show_all()
+        panes.set_position(self.window.get_allocated_width() // 2)
+        self.browser_split.set_position(496)
+
+    def connection_strip(self):
+        strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        strip.get_style_context().add_class("connect-strip")
+        connection = Gtk.Box(spacing=9)
+        actions = Gtk.Box(spacing=9)
+        strip.pack_start(connection, False, False, 0)
+        self.target_field = Gtk.Entry(text=self.host)
+        self.target_field.set_placeholder_text("Hostname or IP address" if self.direct else "Hostname, IP address or SSH alias")
+        self.port_field = Gtk.Entry(text=str(self.port), width_chars=6, max_length=5)
+        fields = [("Server host" if self.direct else "Host", self.target_field, True)]
+        self.start_field = None
+        if not self.direct:
+            self.user_field = Gtk.Entry(text=self.username, width_chars=12, placeholder_text="SSH default")
+            self.ssh_port_field = Gtk.Entry(text=str(self.ssh_port or ""), width_chars=6, max_length=5,
+                                            placeholder_text="Default")
+            fields.extend((("SSH username", self.user_field, True),
+                           ("SSH port", self.ssh_port_field, False)))
+            self.start_field = Gtk.Entry(text=self.remote_directory, width_chars=12)
+            self.start_field.set_placeholder_text("Remote home")
+        fields.append(("Tsunami port", self.port_field, False))
+        for name, widget, expand in fields:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            caption = label(name)
+            caption.set_mnemonic_widget(widget)
+            box.pack_start(caption, False, False, 0)
+            box.pack_start(widget, False, False, 0)
+            widget.connect("activate", lambda _: self.connect())
+            connection.pack_start(box, expand, expand, 0)
+        self.connect_button = button("Connect", self.connect, "network-transmit-receive-symbolic")
+        self.connect_button.get_style_context().add_class("primary")
+        self.connect_button.set_valign(Gtk.Align.END)
+        connection.pack_start(self.connect_button, False, False, 0)
+        if self.start_field is not None:
+            self.start_field.connect("activate", lambda _: self.connect())
+            caption = label("Start directory")
+            caption.set_mnemonic_widget(self.start_field)
+            actions.pack_start(caption, False, False, 0)
+            actions.pack_start(self.start_field, True, True, 0)
+            actions.pack_start(button("Saved servers", self.edit_servers, "folder-remote-symbolic"),
+                               False, False, 0)
+        hidden = Gtk.CheckButton(label="Hidden files", active=self.show_hidden)
+        hidden.connect("toggled", lambda _: self.toggle_hidden())
+        self.cancel_button = button("Cancel", self.cancel_operation, "process-stop-symbolic")
+        for widget in (button("Refresh", self.refresh, "view-refresh-symbolic"), hidden, self.cancel_button):
+            actions.pack_start(widget, False, False, 0)
+        strip.pack_start(actions, False, False, 0)
+        return strip
+
+    def transfer_panel(self):
+        self.transfers = Gtk.ListStore(str, str, str, str, str)
+        queue = Gtk.TreeView(model=self.transfers)
+        for index, (title, width) in enumerate((("Direction", 108), ("File", 180),
+                                                ("Destination", 250), ("Size", 100), ("Status", 105))):
+            text_column(queue, title, index, width)
+        queue.set_tooltip_column(2)
+        panel = Gtk.Notebook()
+        panel.set_size_request(-1, 150)
+        panel.append_page(scrolled(queue), label("Transfer queue"))
+        self.activity = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                    left_margin=10, right_margin=8, top_margin=6,
+                                    wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        panel.append_page(scrolled(self.activity), label("Activity log"))
+        self.panel = panel
+        return panel
+
+    def connect(self):
+        try:
+            settings = Connection.from_fields(**self.connection_fields(), direct=self.direct)
+        except ValueError as error:
+            self.log(str(error))
+            return
+        self.use_server(settings)
+
+    def connection_fields(self):
+        fields = dict(host=self.target_field.get_text(), tsunami_port=self.port_field.get_text())
+        if not self.direct:
+            fields.update(username=self.user_field.get_text(), ssh_port=self.ssh_port_field.get_text(),
+                          remote_directory=self.start_field.get_text())
+        return fields
+
+    def use_server(self, settings):
+        if self.busy:
+            self.log("Wait for transfers and browsing to finish before changing the connection")
+            return
+        self.target_field.set_text(settings.host)
+        self.port_field.set_text(str(settings.tsunami_port))
+        if not self.direct:
+            self.user_field.set_text(settings.username)
+            self.ssh_port_field.set_text(str(settings.ssh_port or ""))
+            self.start_field.set_text(settings.remote_directory)
+        self.connect_server(settings)
+
+    def edit_servers(self):
+        ServerDialog(self).run()
+
+    def keypress(self, _window, event):
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        if event.keyval == Gdk.KEY_F5:
+            self.refresh()
+        elif event.keyval == Gdk.KEY_Escape:
+            self.cancel_operation()
+        elif ctrl and event.keyval == Gdk.KEY_l:
+            view = self.remote_view if self.remote_view.files.is_focus() else self.local_view
+            if view.path is not None:
+                view.path.grab_focus()
+        elif ctrl and event.keyval == Gdk.KEY_s and not self.direct:
+            self.edit_servers()
+        elif ctrl and event.keyval == Gdk.KEY_q:
+            self.quit()
+        else:
+            return False
+        return True
+
+    def update_views(self):
+        self.local_view.show(self.local.entries, self.local_dir)
+        remote_path = PurePosixPath(self.remote_directory) if self.managed and not self.starting else None
+        self.remote_view.show(self.remote.entries, remote_path)
+        self.connection.set_text(printable(self.remote_status))
+        self.connect_button.set_sensitive(not self.busy)
+        self.cancel_button.set_sensitive(bool(self.browse_task or self.transfer_task))
+
+        jobs = tuple(("Download" if job.direction == "Get" else "Upload",
+                      printable(job.entry.name), printable(job.destination),
+                      file_size(job.entry.size), job.status) for job in self.queue)
+        if jobs != self.jobs_shown:
+            self.transfers.clear()
+            for row in jobs:
+                self.transfers.append(row)
+            self.jobs_shown = jobs
+
+        messages = tuple(self.messages)
+        if messages != self.messages_shown:
+            buffer = self.activity.get_buffer()
+            buffer.set_text("\n".join(printable(line.text) for line in messages))
+            self.activity.scroll_to_iter(buffer.get_end_iter(), 0, False, 0, 0)
+            self.messages_shown = messages
+        queued = sum(job.status == "Queued" for job in self.queue)
+        latest = next((line.message for line in reversed(messages) if not line.detail), "")
+        self.status.set_text(f"{queued} queued" + (f"   ·   {latest}" if latest else ""))
+
+    def tick(self):
+        if self.closing:
+            return GLib.SOURCE_REMOVE
+        self.poll_tasks()
+        self.update_views()
+        return GLib.SOURCE_CONTINUE
+
+    def quit(self, *_args):
+        self.closing = True
+        Gtk.main_quit()
+        return True
+
+    def run(self):
+        self.start()
+        try:
+            self.update_views()
+            GLib.timeout_add(120, self.tick)
+            Gtk.main()
+        finally:
+            self.close()
+            self.window.destroy()
+
+
+def askpass():
+    prompt = sys.argv[1] if len(sys.argv) == 2 else "OpenSSH authentication"
+    mode = os.environ.get("SSH_ASKPASS_PROMPT")
+    if mode in ("confirm", "none"):
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION if mode == "confirm"
+                                   else Gtk.MessageType.INFO,
+                                   buttons=Gtk.ButtonsType.YES_NO if mode == "confirm"
+                                   else Gtk.ButtonsType.OK, text=prompt)
+        dialog.set_title("Tsunami NG · OpenSSH")
+        dialog.set_default_response(Gtk.ResponseType.NO if mode == "confirm" else Gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            print("yes")
+            return 0
+        return 0 if mode == "none" and response == Gtk.ResponseType.OK else 1
+
+    dialog = Gtk.Dialog(title="Tsunami NG · OpenSSH")
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Continue", Gtk.ResponseType.OK)
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    body = dialog.get_content_area()
+    body.set_border_width(14)
+    body.set_spacing(10)
+    message = label(prompt)
+    message.set_line_wrap(True)
+    entry = Gtk.Entry(visibility=False, activates_default=True, width_chars=38)
+    body.pack_start(message, False, False, 0)
+    body.pack_start(entry, False, False, 0)
+    body.show_all()
+    entry.grab_focus()
+    response = dialog.run()
+    value = entry.get_text()
+    dialog.destroy()
+    if response == Gtk.ResponseType.OK:
+        print(value)
+        return 0
+    return 1
+
+
+def main():
+    if os.environ.get("TSUNAMI_NG_ASKPASS") == "1":
+        if not Gtk.init_check()[0]:
+            return 1
+        return askpass()
+    parser, options = launch_options(__doc__)
+    if not Gtk.init_check()[0]:
+        parser.exit(1, f"{parser.prog}: could not open a graphical display\n")
+    app = DesktopManager(*options)
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
+    signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

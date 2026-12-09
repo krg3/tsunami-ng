@@ -85,32 +85,51 @@ Compiling
        since more contiguous access on server side
        
 
-Terminal file manager
-=====================
+Desktop and terminal file managers
+==================================
 
  On a clean checkout, build the standard client and server with a C
- compiler and make. The terminal interface requires Python 3.8 or newer
- with curses.
+ compiler and make. Both interfaces require Python 3.8 or newer. The
+ desktop interface requires GTK 3 and PyGObject (`python3-gi` and
+ `gir1.2-gtk-3.0` on Debian). The terminal interface uses curses.
 
    make -f Makefile.tui
-   ./tsunami-ng
+   ./tsunami-ng-gui        # Desktop
+   ./tsunami-ng            # Terminal
 
  If you built the client outside the checkout, supply its path with
- `./tsunami-ng --client /path/to/tsunami`.
+ the --client option. Both launchers accept the same command-line options.
 
- Press F2 and enter an SSH target (user@host or an alias from your SSH
- config), the Tsunami TCP port (46224 by default), and the starting
- remote directory. The directory defaults to the remote home. The right
- pane uses SFTP to list directories and regular files.
+ In the desktop interface, use the connection bar to enter a host or SSH
+ alias, an SSH username, and a starting remote directory. Use Saved
+ servers or Ctrl+S to create, edit, and connect to named profiles. Double-click
+ folders to browse, or type a directory into either path field and press
+ Enter. Select files and click Upload or Download to queue them. The
+ Transfer queue and Activity log tabs show transfer status and diagnostics.
 
- Tab moves between panes. Press Enter to open a directory, including ..
- to go up. F5 queues the selected file for copying to the directory in
- the opposite pane. On a remote file, Enter also queues a download.
- Queued transfers keep their source and destination paths as you browse.
- Transfers run one at a time and preserve existing destination files.
+ In the terminal interface, press F2 to choose a saved profile or create
+ a connection. Enter connects, E edits the selected profile, and D
+ deletes it. Tab switches between file panes.
+ Enter opens the highlighted directory, including .. to go up. Insert
+ marks or unmarks a file, and F5 queues the marked files or the current
+ file for copying to the opposite pane. On a remote file, Enter queues a
+ download. F3 opens the queue and F9 opens the menu.
 
- OpenSSH handles host-key verification and login prompts. The file
- manager installs missing Linux binaries via SFTP under ~/.tsunami-ng
+ The remote directory defaults to the remote home. Both interfaces use
+ SFTP to browse directories and regular files. Queued transfers keep
+ their source and destination paths as you browse. Transfers run one at a
+ time and preserve existing destination files.
+
+ The SSH port controls the OpenSSH connection. A blank SSH port uses
+ your SSH config or port 22. The separate Tsunami TCP port defaults to
+ 46224. A blank username uses the account from your SSH config or your
+ local username. You can still enter a target as user@host. Named profiles
+ are shared by both interfaces in ~/.config/tsunami-ng/servers.json.
+
+ OpenSSH handles host-key verification and login. The desktop interface
+ displays OpenSSH prompts in dialogs. The terminal interface passes them
+ to the terminal. The file manager installs missing Linux binaries via
+ SFTP under ~/.tsunami-ng
  when first needed. Downloads need tsunamid on the remote host and
  uploads need tsunami there. For a different remote architecture or
  runtime use --server-binary /path/to/tsunamid and
@@ -130,7 +149,7 @@ Terminal file manager
  SSH client's IPv4 address as seen by the server. For uploads the
  configured SSH HostName must resolve to an IPv4 address reachable by UDP.
 
- For an already-running Tsunami server, launch ./tsunami-ng --direct
+ For an already-running Tsunami server, launch either interface with --direct
  for download-only access with Tsunami's shared-file listing. For a
  custom shared secret in direct mode, set TSUNAMI_NG_PASSPHRASE in
  the file manager's environment.
