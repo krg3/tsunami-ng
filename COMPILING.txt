@@ -149,14 +149,31 @@ Desktop and terminal file managers
  below them; Enter on a saved server connects to it, E puts it in the
  form to change, Del deletes it, and F5 saves the form as a server. The
  SSH and Tsunami ports stay as last used (or as the saved server has
- them); set a different SSH port for a host in ~/.ssh/config. Tab
- switches between file panes.
+ them); set a different SSH port for a host in ~/.ssh/config. SSH
+ asks for passwords and new host keys in a window over the screen.
+
+ b opens the bookmarks. Before connecting it lists the saved servers:
+ Enter connects, a adds one (username, host and starting directory), e
+ changes one and Del deletes it. Once connected it lists the bookmarks
+ of that server, each a local and a remote folder opened together:
+ Enter goes to both, a bookmarks the folders open now (saving the
+ server first if it is not saved yet), e changes one and Del deletes
+ it; Tab switches to the servers. Bookmarks are kept with the servers
+ in ~/.config/tsunami-ng/servers.json, shared with the desktop
+ interface.
+
+ Tab switches between file panes.
  Enter opens the highlighted directory, including .. to go up. Insert
  marks or unmarks the file or folder under the cursor and moves down,
  as in Midnight Commander, and * inverts the marks. F5 queues the marked
  files and folders, or the current one, for copying to the opposite
- pane, and clears the marks. On a remote file, Enter queues a download.
- F3 opens the queue and F9 opens the menu. Ctrl+F filters the current
+ pane, and clears the marks. F7 moves them instead: each file is copied,
+ its copy checked with SHA-256 against the original, and only then is
+ the original deleted, with any folders the move empties; an original
+ whose copy cannot be checked or differs stays where it was. F8 deletes
+ the marked items, or the current one, after asking. On a remote file,
+ Enter queues a download. F3 opens the queue, F3 again the log, and F9
+ opens the menu. Ctrl+F filters the current
  pane by name as you type: the arrow keys, Insert and F5 work on the
  matches, Enter closes the box and keeps the filter, and Esc clears it.
  Press ? or F1 for a window listing the keys.
@@ -220,8 +237,7 @@ Desktop and terminal file managers
  one previews it) and turn checks, compression and hidden files on or
  off. The themes use the terminal's 256-colour palette, so they look
  closest in terminals with 256 colours or more. F6 refreshes
- the panes, F7 opens the transfer log with diagnostics, F8 cancels the
- current operation, and F10 or q quits. Press . to toggle hidden
+ the panes, x cancels the current transfer, and F10 or q quits. Press . to toggle hidden
  entries. The theme is saved under [appearance] in
  ~/.config/tsunami-ng/tsunami-ng.conf.
 

@@ -588,6 +588,30 @@ class RemoteSession:
         size, _, path = result[1].partition(" ")
         return path, int(size)
 
+    # Deletes the files named first, printing the number of each one still there, then
+    # removes the folders named after them that are empty; folders with anything left stay.
+    REMOVE_SCRIPT = r"""
+        index=0
+        for path in %s; do
+            rm -f -- "$path" 2>/dev/null
+            if [ -e "$path" ] || [ -L "$path" ]; then echo "$index"; fi
+            index=$((index + 1))
+        done
+        for folder in %s; do rmdir -- "$folder" 2>/dev/null; done
+        exit 0
+    """
+
+    def remove_moved(self, files, folders, cancel):
+        """Delete the originals of moved files, then the folders they leave empty (deepest
+        first); returns the files that could not be deleted."""
+        def quoted(paths):
+            safe = [path if path.startswith("/") else "./" + path for path in map(str, paths)]
+            return " ".join(shlex.quote(path) for path in safe) or "''"
+        script = self.REMOVE_SCRIPT % (quoted(files) if files else "", quoted(folders) if folders else "")
+        output, _ = run_client(self.ssh(script), cancel, timeout=120)
+        kept = {int(line) for line in os.fsdecode(output).split() if line.isdigit()}
+        return [path for index, path in enumerate(files) if index in kept]
+
     def remove_quietly(self, path):
         """Remove a leftover file on the server, if the session still works."""
         try:

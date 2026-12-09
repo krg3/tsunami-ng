@@ -633,8 +633,13 @@ struct Nack {
     ripe: u64,
     next_sweep: Instant,
     rtt: Duration,
-    /// Bytes per second arriving, smoothed; how long resends take to come.
+    /// Bytes per second arriving, smoothed, and the recent best, which fades slowly: how
+    /// long resends take to come. The best counts, so that when a burst of resends is lost
+    /// and nothing arrives, the wait for them does not grow as the measured rate falls.
     rate: f64,
+    peak: f64,
+    /// Since when nothing has arrived, if nothing has.
+    idle_since: Option<Instant>,
     /// Blocks asked for since the last sweep began.
     asked: u64,
     /// Bytes each resent block takes on the wire.
@@ -650,6 +655,8 @@ impl Nack {
             next_sweep: Instant::now(),
             rtt: rtt.max(Duration::from_millis(2)),
             rate: 1e6,
+            peak: 1e6,
+            idle_since: None,
             asked: 0,
             packet: (HEADER_LEN + block_size + TAG_LEN) as f64,
         }
@@ -660,6 +667,19 @@ impl Nack {
         if interval.as_secs_f64() > 0.0 {
             let measured = bytes as f64 / interval.as_secs_f64();
             self.rate = (0.75 * self.rate + 0.25 * measured).max(125_000.0);
+            self.peak = self.rate.max(self.peak * 0.995);
+        }
+        // Nothing arriving for a few round trips while blocks are missing: what was asked for
+        // again was lost too, so ask for it all once more now rather than at the next sweep.
+        if bytes > 0 {
+            self.idle_since = None;
+        } else if self.idle_since.is_none() {
+            self.idle_since = Some(now);
+        } else if self.idle_since.is_some_and(|since| now - since >= (self.rtt * 3).max(Duration::from_millis(300))) {
+            self.idle_since = Some(now);
+            if self.sweep.is_none() {
+                self.next_sweep = now;
+            }
         }
         if limit > self.frontier {
             let (reached, listed) = have.missing(self.frontier, limit, MAX_RANGES, out);
@@ -691,7 +711,7 @@ impl Nack {
     /// to send it all: a few round trips, plus the time the backlog takes at this rate.
     fn rearm(&mut self, now: Instant) {
         self.ripe = self.frontier;
-        let backlog = Duration::from_secs_f64((self.asked as f64 * self.packet / self.rate).min(30.0));
+        let backlog = Duration::from_secs_f64((self.asked as f64 * self.packet / self.peak).min(5.0));
         self.next_sweep = now + (self.rtt * 3).max(Duration::from_millis(60)) + backlog;
         self.asked = 0;
     }

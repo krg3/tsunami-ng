@@ -1,6 +1,6 @@
 # Maintainer: krg3 <krg3@users.noreply.github.com>
 pkgname=tsunami-ng
-pkgver=2.0
+pkgver=2.2
 pkgrel=1
 pkgdesc="Fast file transfers over encrypted UDP"
 arch=('x86_64' 'aarch64')

@@ -2,12 +2,22 @@
 """Terminal file manager for the Tsunami UDP client."""
 import curses
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path, PurePosixPath
+import queue
+import select
 import signal
+import socket
+import sys
+import tempfile
+import textwrap
+import threading
 import time
 import unicodedata
 
 from tsunami_manager import FileManager, file_size, handle_termination, launch_options, printable
-from tsunami_profiles import Connection
+from tsunami_profiles import Bookmark, Connection
 
 
 @dataclass(frozen=True)
@@ -97,14 +107,18 @@ HELP = (
     ("Marking", None),
     ("Insert", "mark or unmark the file or folder, and move down"),
     ("*", "invert the marks in the pane (only what a filter shows)"),
-    ("Transfers", None),
+    ("Files", None),
     ("F5", "copy the marked items, or the current one, to the other pane"),
-    ("F3", "show the transfer queue; F7 shows the log"),
-    ("F8", "cancel the current transfer; Retry resumes it later"),
+    ("F7", "move them: copy, check the copy with SHA-256, then delete the original"),
+    ("F8", "delete the marked items, or the current one, after asking"),
+    ("Transfers", None),
+    ("F3", "show the transfer queue; F3 again shows the log, then closes it"),
+    ("x", "cancel the current transfer; Retry resumes it later"),
     ("v", "check transfers with SHA-256 (on or off)"),
     ("z", "compress large files when both sides can (on or off)"),
     ("Connection and screen", None),
     ("F2", "connect: username, host and directory, or a saved server (F5 saves one)"),
+    ("b", "bookmarks: saved servers, or once connected, this server's folder pairs"),
     ("F6", "refresh both panes"),
     ("F4", "preferences: colour theme, checks, compression, hidden files"),
     ("F9", "menu bar; F10 or q quits"),
@@ -120,7 +134,9 @@ HELP = (
     ("Small files", "under 8 MiB go many at a time through the SSH connection"),
     ("Large files", "go by Tsunami over UDP; the server must accept UDP"),
     ("Stopped files", "keep what arrived; retry or queue them again to resume"),
-    ("Settings", "~/.config/tsunami-ng/; saved servers in servers.json"),
+    ("Moving", "the original stays if the copy cannot be checked or differs"),
+    ("SSH prompts", "passwords and host keys are asked for in a window"),
+    ("Settings", "~/.config/tsunami-ng/; servers and bookmarks in servers.json"),
 )
 
 # The menu bar's titles and the columns they start at, as render() draws them.
@@ -137,6 +153,105 @@ def draw(window, row, col, text, width, style=0):
         pass
 
 
+def edit_text(key, value, cursor):
+    """Apply an editing key to a one-line field: (value, cursor), or None if the key is not one."""
+    if key in ("\b", "\x7f", curses.KEY_BACKSPACE):
+        return (value[:cursor - 1] + value[cursor:], cursor - 1) if cursor else (value, cursor)
+    if key == curses.KEY_DC:
+        return value[:cursor] + value[cursor + 1:], cursor
+    if key == curses.KEY_LEFT:
+        return value, max(0, cursor - 1)
+    if key == curses.KEY_RIGHT:
+        return value, min(len(value), cursor + 1)
+    if key == curses.KEY_HOME:
+        return value, 0
+    if key == curses.KEY_END:
+        return value, len(value)
+    if key == "\x15":            # Ctrl+U clears the field
+        return "", 0
+    if isinstance(key, str) and key.isprintable():
+        return value[:cursor] + key + value[cursor:], cursor + 1
+    return None
+
+
+def remote_display(directory):
+    """A remote directory as people write it: the home directory is ~."""
+    if directory in ("", "."):
+        return "~"
+    return directory if directory.startswith("/") else "~/" + directory
+
+
+class AskpassBridge:
+    """OpenSSH asks for passwords and host-key answers through SSH_ASKPASS, which runs this
+    program again (see askpass_client). That copy hands the question to the running file
+    manager over a Unix socket in a private directory, so the window can ask it without
+    leaving the screen."""
+
+    def __init__(self):
+        self.directory = tempfile.mkdtemp(prefix="tsunami-askpass-")
+        self.path = os.path.join(self.directory, "socket")
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.path)
+        self.server.listen(4)
+        self.requests = queue.Queue()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            try:
+                connection.settimeout(10)
+                data = b""
+                while not data.endswith(b"\n") and len(data) < 65536:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                request = json.loads(data)
+                connection.settimeout(None)
+            except (OSError, ValueError):
+                connection.close()
+                continue
+            self.requests.put((request, connection))
+
+    def close(self):
+        self.server.close()
+        try:
+            os.unlink(self.path)
+            os.rmdir(self.directory)
+        except OSError:
+            pass
+
+
+def askpass_client():
+    """Run by OpenSSH as SSH_ASKPASS: ask the file manager that started SSH, print the answer."""
+    prompt = sys.argv[1] if len(sys.argv) > 1 else "OpenSSH authentication"
+    path = os.environ.get("TSUNAMI_NG_ASKPASS_SOCKET")
+    if not path:
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.connect(path)
+            connection.sendall(json.dumps({"prompt": prompt,
+                                           "mode": os.environ.get("SSH_ASKPASS_PROMPT", "")}).encode() + b"\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = connection.recv(4096)
+                if not chunk:
+                    return 1
+                data += chunk
+        answer = json.loads(data).get("answer")
+    except (OSError, ValueError):
+        return 1
+    if answer is None:
+        return 1
+    print(answer)
+    return 0
+
+
 class TerminalManager(FileManager):
     def __init__(self, screen, *options):
         self.screen = screen
@@ -151,6 +266,14 @@ class TerminalManager(FileManager):
         self.key_areas, self.menu_areas, self.drawer_top = [], [], 0
         self.last_click = (0.0, -1, -1)
         self.filtering = None       # the side whose filter is being typed (Ctrl+F)
+        self.asking = False         # an SSH question is on the screen
+        try:
+            self.bridge = AskpassBridge()
+        except OSError:
+            self.bridge = None      # then SSH asks in the terminal, outside the window
+        else:
+            os.environ["TSUNAMI_NG_ASKPASS_SOCKET"] = self.bridge.path
+            self.askpass = str(Path(__file__).resolve())
         super().__init__(*options)
 
     def log(self, message, details=""):
@@ -559,6 +682,430 @@ class TerminalManager(FileManager):
             except curses.error:
                 pass
 
+    def poll_tasks(self, start_next=True):
+        super().poll_tasks(start_next)
+        if self.bridge is None or self.asking:
+            return
+        try:
+            request, connection = self.bridge.requests.get_nowait()
+        except queue.Empty:
+            return
+        self.asking = True
+        try:
+            answer = self.ask_ssh(request, connection)
+            try:
+                connection.sendall(json.dumps({"answer": answer}).encode() + b"\n")
+            except OSError:
+                pass
+        finally:
+            connection.close()
+            self.asking = False
+
+    def popup(self, title, rows, box=70):
+        """Draw a window in the middle of the screen over everything else: rows are (text,
+        style) pairs, None meaning the window's own style. Returns (top, left, inner width),
+        or None when the terminal is too small for it."""
+        self.render(show=False)
+        height, width = self.screen.getmaxyx()
+        box = min(width - 2, box)
+        inner = box - 2
+        total = len(rows) + 2
+        if box < 34 or height < total:
+            return None
+        top, left = (height - total) // 2, (width - box) // 2
+        draw(self.screen, top, left, "┌" + f" {title} ".center(inner, "─") + "┐", box, self.header_style)
+        for row, (text, style) in enumerate(rows, top + 1):
+            draw(self.screen, row, left, "│" + fit(text, inner, pad=True) + "│", box,
+                 self.header_style if style is None else style)
+        draw(self.screen, top + total - 1, left, "└" + "─" * inner + "┘", box, self.header_style)
+        return top, left, inner
+
+    def show_cursor(self, position):
+        try:
+            if position is None:
+                curses.curs_set(0)
+            else:
+                curses.curs_set(1)
+                self.screen.move(*position)
+        except curses.error:
+            pass
+
+    def wait_key(self, still_wanted=None):
+        """The next key, with the transfers looked after while waiting. still_wanted, if given,
+        is asked each time round; when it says no, None is returned."""
+        while True:
+            try:
+                return self.screen.get_wch()
+            except curses.error:
+                pass
+            FileManager.poll_tasks(self)
+            if still_wanted is not None and not still_wanted():
+                return None
+
+    def form(self, title, labels, values, check=None, intro=(), masked=False, still_wanted=None):
+        """Ask for several one-line values; returns them, or None when cancelled. check, given
+        the values, returns what is wrong with them, or nothing to accept them."""
+        values = list(values)
+        cursors = [len(value) for value in values]
+        focus, message, wrong = 0, "", False
+        try:
+            while True:
+                label_width = max(len(label) for label in labels) + 2
+                rows = [(line, None) for line in intro] + [("", None)]
+                rows += [(f"  {label}", None) for label in labels]
+                hint = "Enter accepts · Tab moves · Esc cancels" if len(labels) > 1 else "Enter accepts · Esc cancels"
+                rows += [("", None), ("  " + (message or hint),
+                                      self.header_style | (curses.A_BOLD if wrong else 0))]
+                geometry = self.popup(title, rows)
+                if geometry is None:
+                    self.log(f"The window is too small for {title}")
+                    return None
+                top, left, inner = geometry
+                start = left + 1 + label_width + 2
+                field = inner - label_width - 4
+                cursor = None
+                for index, value in enumerate(values):
+                    row = top + 1 + len(intro) + 1 + index
+                    offset = max(0, cursors[index] - field + 1)
+                    shown = "•" * len(value) if masked else value
+                    draw(self.screen, row, start, fit(shown[offset:offset + field], field, pad=True), field,
+                         self.selection_style if index == focus else self.body_style)
+                    if index == focus:
+                        cursor = (row, start + cursors[index] - offset)
+                self.show_cursor(cursor)
+                self.screen.refresh()
+                key = self.wait_key(still_wanted)
+                if key is None or key == "\x1b":
+                    return None
+                if key in (curses.KEY_RESIZE, curses.KEY_MOUSE):
+                    if key == curses.KEY_MOUSE:
+                        self.mouse()
+                    continue
+                message, wrong = "", False
+                if key in ("\n", "\r", curses.KEY_ENTER):
+                    problem = check(values) if check else None
+                    if problem:
+                        message, wrong = problem, True
+                        continue
+                    return values
+                if key in ("\t", curses.KEY_DOWN):
+                    focus = (focus + 1) % len(values)
+                elif key in (curses.KEY_BTAB, curses.KEY_UP):
+                    focus = (focus - 1) % len(values)
+                else:
+                    edited = edit_text(key, values[focus], cursors[focus])
+                    if edited is not None:
+                        values[focus], cursors[focus] = edited
+        finally:
+            self.show_cursor(None)
+
+    def confirm(self, title, lines):
+        """Ask a yes-or-no question; True only for y."""
+        geometry = self.popup(title, [("", None), *((f"  {line}", None) for line in lines), ("", None),
+                                      ("  y confirms · any other key cancels", self.header_style | curses.A_BOLD)])
+        if geometry is None:
+            self.log(f"The window is too small for {title}")
+            return False
+        self.screen.refresh()
+        key = self.wait_key()
+        if key == curses.KEY_MOUSE:
+            self.mouse()
+        return key in ("y", "Y")
+
+    def ask_ssh(self, request, connection):
+        """Show OpenSSH's question (a password, or whether to trust a new host key) and return
+        the answer, or None to say no. Gives up if SSH stops waiting for it."""
+        prompt = str(request.get("prompt", "")).strip() or "OpenSSH authentication"
+        mode = request.get("mode", "")
+
+        def still_wanted():
+            # SSH ended (cancelled, or timed out): its end of the socket has closed.
+            try:
+                readable, _, _ = select.select([connection], [], [], 0)
+                return not readable or connection.recv(1, socket.MSG_PEEK) != b""
+            except OSError:
+                return False
+
+        _, width = self.screen.getmaxyx()
+        wrap = max(20, min(width - 2, 70) - 6)
+        intro = [""] + ["  " + part for line in prompt.splitlines()
+                        for part in (textwrap.wrap(line, wrap) or [""])]
+        if mode in ("confirm", "none"):
+            hint = "y answers yes · any other key no" if mode == "confirm" else "Any key continues"
+            while still_wanted():
+                geometry = self.popup("SSH", [(line, None) for line in intro]
+                                      + [("", None), ("  " + hint, self.header_style | curses.A_BOLD)])
+                if geometry is None:
+                    return None
+                self.screen.refresh()
+                key = self.wait_key(still_wanted)
+                if key is None:
+                    return None
+                if key == curses.KEY_RESIZE:
+                    continue
+                if key == curses.KEY_MOUSE:
+                    self.mouse()
+                    continue
+                if mode == "none":
+                    return ""
+                return "yes" if key in ("y", "Y") else None
+            return None
+        # A host key question wants yes, no or a fingerprint typed in plain sight.
+        plain = "yes/no" in prompt.lower()
+        answer = self.form("SSH", ["Answer" if plain else "Password"], [""], intro=intro,
+                           masked=not plain, still_wanted=still_wanted)
+        return None if answer is None else answer[0]
+
+    def delete_items(self):
+        """F8: delete the marked items, or the current one, after asking."""
+        if self.drawer:
+            return
+        side = self.focus
+        pane = self.pane()
+        marked = [entry for entry in pane.all_entries if entry.name in self.marks[side]]
+        entries = [entry for entry in (marked or [pane.current]) if entry is not None and entry.name != ".."]
+        if not entries:
+            self.log("Select files or folders to delete")
+            return
+        if side and not self.can_change(True):
+            self.log("Connect over SSH before deleting remote files")
+            return
+        where = remote_display(self.remote_directory) if side else str(self.local_dir)
+        if len(entries) == 1:
+            entry = entries[0]
+            what = [f"the folder {entry.name}", "and everything in it"] if entry.directory else [entry.name]
+        else:
+            folders = sum(entry.directory for entry in entries)
+            files = len(entries) - folders
+            parts = [f"{files} file{'s' * (files != 1)}" if files else "",
+                     f"{folders} folder{'s' * (folders != 1)} with everything in them" if folders else ""]
+            what = [" and ".join(part for part in parts if part)]
+        lines = ["Delete " + what[0], *what[1:], f"from {'the server, ' if side else ''}{where}?"]
+        waiting = self.waiting_to_delete(bool(side), entries)
+        if waiting:
+            lines.append(f"{waiting} queued transfer{'s' * (waiting != 1)} of them will be removed.")
+        if self.confirm("Delete", lines):
+            self.delete(bool(side), entries)
+            self.marks[side].clear()
+
+    def bookmarks(self):
+        """b: before connecting, the saved servers to connect to, add, change or delete; once
+        connected, this server's bookmarks, each a local and a remote folder to open together.
+        Tab switches between the two while connected."""
+        if self.direct:
+            self.log("Bookmarks are for SSH connections; this window was started for a shared-file server")
+            return
+        connected = self.managed is not None and not self.starting
+        view = "places" if connected else "servers"
+        selected = {"servers": 0, "places": 0}
+        scroll, message, wrong = 0, "", False
+        deleting = None
+        while True:
+            try:
+                tree = self.profiles.load_tree()
+            except (OSError, ValueError) as error:
+                self.log(f"Could not read saved servers: {error}")
+                return
+            site = tree.site(self.current_site) if connected and self.current_site else None
+            if view == "servers":
+                items = sorted(tree.sites, key=lambda item: item.name.casefold())
+                texts = [f"{item.name}  ·  {item.connection.target}  ·  "
+                         f"{remote_display(item.connection.remote_directory)}" for item in items]
+                title = "Servers"
+                hint = "Enter connects · a adds · e edits · Del deletes"
+                empty = "No saved servers yet: a adds one"
+            else:
+                items = list(site.bookmarks) if site else []
+                texts = [f"{item.name}  ·  {item.local_directory or '(stays)'}  ⇄  "
+                         f"{remote_display(item.remote_directory) if item.remote_directory else '(stays)'}"
+                         for item in items]
+                title = f"Bookmarks · {site.name if site else self.ssh_target}"
+                hint = "Enter opens · a adds these folders · e edits · Del deletes"
+                empty = ("No bookmarks yet: a adds the folders open now" if site else
+                         "This server is not saved yet: a saves it with a bookmark of the folders open now")
+            if connected:
+                hint += " · Tab " + ("servers" if view == "places" else "bookmarks")
+            index = selected[view] = max(0, min(selected[view], len(items) - 1))
+            height, _ = self.screen.getmaxyx()
+            shown = max(1, min(len(items) or 1, height - 10, 14))
+            scroll = max(min(scroll, index), index - shown + 1, 0)
+            rows = [("", None)]
+            if items:
+                for slot in range(shown):
+                    position = scroll + slot
+                    if position < len(items):
+                        rows.append(("  " + texts[position],
+                                     self.selection_style if position == index else None))
+                    else:
+                        rows.append(("", None))
+            else:
+                rows.append(("  " + empty, None))
+            more = len(items) - scroll - shown
+            rows.append((f"  ↓ {more} more" if more > 0 else "", None))
+            if deleting is not None:
+                status = (f"  Delete {deleting}? y deletes it, any other key keeps it", self.header_style | curses.A_BOLD)
+            else:
+                status = ("  " + (message or hint + " · Esc closes"),
+                          self.header_style | (curses.A_BOLD if wrong else 0))
+            rows.append(status)
+            geometry = self.popup(title, rows, box=78)
+            if geometry is None:
+                self.log("The window is too small for bookmarks")
+                return
+            top, left, inner = geometry
+            self.screen.refresh()
+            key = self.wait_key()
+            if key == curses.KEY_RESIZE:
+                continue
+            if deleting is not None:
+                if key in ("y", "Y"):
+                    try:
+                        if view == "servers":
+                            self.profiles.delete(deleting)
+                        else:
+                            self.profiles.delete_bookmark(site.name, deleting)
+                    except (OSError, ValueError) as error:
+                        message, wrong = str(error), True
+                    else:
+                        message, wrong = f"Deleted {deleting}", False
+                        self.log(f"Deleted {'server' if view == 'servers' else 'bookmark'} {deleting}")
+                deleting = None
+                continue
+            message, wrong = "", False
+            if key == curses.KEY_MOUSE:
+                event = self.mouse()
+                if event is None:
+                    continue
+                kind, row, column = event
+                if kind in ("up", "down"):
+                    selected[view] += -1 if kind == "up" else 1
+                    continue
+                if not (top <= row < top + len(rows) + 2 and left <= column < left + inner + 2):
+                    return      # a click outside the window closes it
+                slot = row - top - 2
+                if items and 0 <= slot < shown and scroll + slot < len(items):
+                    selected[view] = scroll + slot
+                    if kind != "double":
+                        continue
+                    key = "\n"
+                else:
+                    continue
+            if key in ("\x1b", "b", "B", curses.KEY_F10):
+                return
+            if key == "\t" and connected:
+                view = "servers" if view == "places" else "places"
+                scroll = 0
+            elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE,
+                         curses.KEY_HOME, curses.KEY_END):
+                selected[view] += {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -shown,
+                                   curses.KEY_NPAGE: shown, curses.KEY_HOME: -len(items),
+                                   curses.KEY_END: len(items)}[key]
+            elif key in ("\n", "\r", curses.KEY_ENTER) and items:
+                item = items[index]
+                if view == "servers":
+                    self.marks[1].clear()
+                    self.connect_server(item.connection, item.name)
+                else:
+                    self.open_bookmark(site, item)
+                return
+            elif key in ("a", "A"):
+                if view == "servers":
+                    message, wrong = self.edit_server(None), False
+                else:
+                    message = self.add_bookmark(site)
+            elif key in ("e", "E") and items:
+                message = (self.edit_server(items[index]) if view == "servers"
+                           else self.edit_bookmark(site, items[index]))
+            elif key in (curses.KEY_DC, "d", "D") and items:
+                deleting = items[index].name
+
+    def edit_server(self, site):
+        """Add a saved server (site None; filled from the connection open now, if any) or change
+        one. Returns a line to show."""
+        if site is not None:
+            connection, name = site.connection, site.name
+        elif self.managed is not None and not self.starting:
+            connection = Connection(self.host, self.username, self.ssh_port, self.port, self.remote_directory)
+            name = self.host
+        else:
+            connection, name = Connection("", "", None, self.port, "."), ""
+        built = []
+
+        def check(values):
+            try:
+                built[:] = [Connection.from_fields(values[2], values[1],
+                                                   "" if connection.ssh_port is None else str(connection.ssh_port),
+                                                   str(connection.tsunami_port), values[3] or ".")]
+            except ValueError as error:
+                return str(error)
+            return None
+
+        values = self.form("Change server" if site else "Add server",
+                           ["Name", "Username", "Host or IP", "Directory"],
+                           [name, connection.username, connection.host,
+                            "" if connection.remote_directory in ("", ".") else connection.remote_directory],
+                           check, intro=["  Directory: where to start; blank for your home directory"])
+        if values is None:
+            return ""
+        try:
+            saved = self.profiles.save(values[0] or values[2], built[0], site.name if site else None)
+        except (OSError, ValueError) as error:
+            return str(error)
+        if site is not None and self.current_site == site.name:
+            self.current_site = saved
+        self.log(f"Saved server {saved}")
+        return f"Saved {saved}"
+
+    def bookmark_form(self, title, name, local, remote):
+        def check(values):
+            try:
+                Bookmark(values[0], values[2].strip(), values[1].strip()).checked()
+            except ValueError as error:
+                return str(error)
+            return None
+        values = self.form(title, ["Name", "Local folder", "Remote folder"], [name, local, remote], check,
+                           intro=["  Opening it goes to both folders; leave one blank to keep that side"])
+        return None if values is None else Bookmark(values[0].strip(), values[2].strip(), values[1].strip())
+
+    def add_bookmark(self, site):
+        """Bookmark the folders open now, saving the server first if it is not saved yet."""
+        if site is None:
+            values = self.form("Save this server", ["Name"], [self.host],
+                               intro=["  Bookmarks belong to a saved server. Save this one as:"])
+            if values is None:
+                return ""
+            try:
+                name = self.profiles.save(values[0] or self.host,
+                                          Connection(self.host, self.username, self.ssh_port, self.port,
+                                                     self.remote_directory))
+            except (OSError, ValueError) as error:
+                return str(error)
+            self.current_site = name
+            self.log(f"Saved server {name}")
+        remote = remote_display(self.remote_directory)
+        default = PurePosixPath(self.remote_directory).name or ("home" if remote == "~" else remote)
+        bookmark = self.bookmark_form("Add bookmark", default, str(self.local_dir), remote)
+        if bookmark is None:
+            return ""
+        try:
+            saved = self.profiles.add_bookmark(self.current_site, bookmark)
+        except (OSError, ValueError) as error:
+            return str(error)
+        self.log(f"Added bookmark {saved.name} on {self.current_site}")
+        return f"Added {saved.name}"
+
+    def edit_bookmark(self, site, bookmark):
+        changed = self.bookmark_form("Change bookmark", bookmark.name, bookmark.local_directory,
+                                     remote_display(bookmark.remote_directory) if bookmark.remote_directory else "")
+        if changed is None:
+            return ""
+        try:
+            saved = self.profiles.update_bookmark(site.name, bookmark.name, changed)
+        except (OSError, ValueError) as error:
+            return str(error)
+        self.log(f"Changed bookmark {saved.name} on {site.name}")
+        return f"Saved {saved.name}"
+
     def pane(self):
         return self.remote if self.focus else self.local
 
@@ -572,13 +1119,14 @@ class TerminalManager(FileManager):
         elif entry and self.focus:
             self.enqueue(True, entry)
 
-    def copy(self):
+    def copy(self, move=False):
+        """F5 copies the marked items, or the current one, to the other side; F7 moves them."""
         if self.drawer:
             return
         pane = self.pane()
         marked = [entry for entry in pane.all_entries if entry.name in self.marks[self.focus]]
         for entry in marked or [pane.current]:
-            self.enqueue(bool(self.focus), entry)
+            self.enqueue(bool(self.focus), entry, move=move)
         # As in Midnight Commander, an operation on marked items clears the marks.
         self.marks[self.focus].clear()
 
@@ -649,6 +1197,11 @@ class TerminalManager(FileManager):
 
     def toggle_drawer(self, name):
         self.drawer = None if self.drawer == name else name
+        self.log_offset = self.queue_offset = 0
+
+    def cycle_drawer(self):
+        """F3: the queue, then the log, then neither."""
+        self.drawer = {None: "Queue", "Queue": "Log"}.get(self.drawer)
         self.log_offset = self.queue_offset = 0
 
     DOUBLE_CLICK = 0.4      # seconds between two clicks on the same row that make a double click
@@ -797,13 +1350,15 @@ class TerminalManager(FileManager):
             jobs.sort(key=lambda job: job.status not in ("Queued", "Receiving", "Sending"))
             for row, job in enumerate(jobs[self.queue_offset:self.queue_offset + rows], top + 1):
                 draw(self.screen, row, 0,
-                     f" {job.direction}  {job.status + (' ' + job.note if job.note else ''):<10} "
+                     f" {'Move' if job.move else job.direction:<4}  {job.status + (' ' + job.note if job.note else ''):<10} "
                      f"{file_size(job.entry.size):>10}  "
                      + (f"{job.verified or '':<12} " if self.verify else "") + job.name,
                      width)
             if not jobs:
                 draw(self.screen, top + 1, 0, " No transfers yet", width)
-        draw(self.screen, top, 0, f" {self.drawer}  ·  Esc closes".ljust(width), width, self.header_style)
+        after = "F3 shows the log" if self.drawer == "Queue" else "F3 closes"
+        draw(self.screen, top, 0, f" {self.drawer}  ·  {after}  ·  Esc closes".ljust(width), width,
+             self.header_style)
 
     def render(self, show=True):
         """Draw the screen. Windows drawn over it pass show=False and send everything in
@@ -846,9 +1401,9 @@ class TerminalManager(FileManager):
                 status += f"   ·   {latest}"
             draw(self.screen, height - 2, 0, status, width)
         keys = ((1, "Help"), (2, "Connect"), (3, "Queue"), (4, "Options"), (5, "Copy"), (6, "Refresh"),
-                (7, "Log"), (8, "Cancel"), (9, "Menu"), (10, "Quit"))
+                (7, "Move"), (8, "Delete"), (9, "Menu"), (10, "Quit"))
         if width < 76:
-            keys = tuple(item for item in keys if item[0] in (1, 2, 5, 7, 9, 10))
+            keys = tuple(item for item in keys if item[0] in (1, 2, 5, 7, 8, 10))
         self.key_areas = []
         for index, (number, label) in enumerate(keys):
             col = index * width // len(keys)
@@ -866,9 +1421,10 @@ class TerminalManager(FileManager):
             (("Left", 0), (("Focus local", curses.KEY_LEFT), ("Refresh", curses.KEY_F6))),
             (("Files", 8), (("Open", 10), ("Mark / unmark", curses.KEY_IC),
                        ("Invert marks", ord("*")),
-                       ("Filter", 6), ("Copy", curses.KEY_F5))),
-            (("Commands", 16), (("Connect", curses.KEY_F2), ("Transfer queue", curses.KEY_F3),
-                                ("Transfer log", curses.KEY_F7), ("Cancel operation", curses.KEY_F8),
+                       ("Filter", 6), ("Copy", curses.KEY_F5), ("Move", curses.KEY_F7),
+                       ("Delete", curses.KEY_F8))),
+            (("Commands", 16), (("Connect", curses.KEY_F2), ("Bookmarks", ord("b")),
+                                ("Queue / log", curses.KEY_F3), ("Cancel transfer", ord("x")),
                                 ("Help", curses.KEY_F1), ("Quit", curses.KEY_F10))),
             (("Options", 27), (("Preferences", curses.KEY_F4), ("Toggle hidden", ord(".")),
                                ("Verify transfers", ord("v")), ("Compression", ord("z")))),
@@ -938,7 +1494,11 @@ class TerminalManager(FileManager):
         try:
             self.event_loop()
         finally:
-            self.close()
+            try:
+                self.close()
+            finally:
+                if self.bridge is not None:
+                    self.bridge.close()
 
     def read_key(self):
         """The next key as getch() gives it. While a filter is typed, characters are read
@@ -1022,7 +1582,7 @@ class TerminalManager(FileManager):
             elif key == curses.KEY_F2 and self.screen.getmaxyx()[0] >= 3:
                 self.connect()
             elif key == curses.KEY_F3:
-                self.toggle_drawer("Queue")
+                self.cycle_drawer()
             elif key == curses.KEY_F4:
                 self.preferences()
             elif key == curses.KEY_F5:
@@ -1030,9 +1590,13 @@ class TerminalManager(FileManager):
             elif key == curses.KEY_F6:
                 self.refresh()
             elif key == curses.KEY_F7:
-                self.toggle_drawer("Log")
+                self.copy(move=True)
             elif key == curses.KEY_F8:
+                self.delete_items()
+            elif key in (ord("x"), ord("X")):
                 self.cancel_operation()
+            elif key in (ord("b"), ord("B")):
+                self.bookmarks()
             elif key == ord("*"):
                 self.invert_marks()
             elif key == ord("."):
@@ -1044,6 +1608,8 @@ class TerminalManager(FileManager):
 
 
 def main():
+    if os.environ.get("TSUNAMI_NG_ASKPASS") == "1":
+        return askpass_client()
     parser, options = launch_options(__doc__)
     try:
         signal.signal(signal.SIGTERM, handle_termination)

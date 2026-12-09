@@ -87,6 +87,8 @@ class Transfer:
     rush: bool = False  # queued with "now": goes ahead of every other waiting file
     kept: int = 0       # bytes saved in a partial file that a retry carries on from
     resumed: int = 0    # bytes this transfer kept from an earlier attempt
+    move: bool = False  # delete the original once the copy is checked (SHA-256) and matches
+    move_root: str = "" # for a file moved with its folder: that folder, emptied folders go up to it
     samples: deque = field(default_factory=lambda: deque(maxlen=64), repr=False)
 
     RATE_WINDOW = 5.0   # seconds of samples the rate is averaged over
@@ -212,6 +214,7 @@ class Expansion:
     local: Path
     remote: PurePosixPath
     rush: bool = False      # queue its files to go next
+    move: bool = False      # move rather than copy: originals go once their copies check out
 
 
 def walk_local(root, cancel):
@@ -799,6 +802,7 @@ class FileManager:
         self.verify_task = None
         self.verify_jobs = []
         self.verify_cancel = Event()
+        self.move_tasks = []            # (future, jobs) deleting the originals of moved files
         self.host = ""
         self.username = ""
         self.ssh_port = None
@@ -945,7 +949,7 @@ class FileManager:
     @property
     def busy(self):
         return (self.browse_task is not None or self.transfer_task is not None or bool(self.expansions)
-                or self.verify_task is not None
+                or self.verify_task is not None or bool(self.move_tasks)
                 or any(job.status == "Queued" or job.verified == "Waiting" for job in self.queue))
 
     def start(self):
@@ -1357,9 +1361,10 @@ class FileManager:
                      + ("" if not self.direct else "; checks need an SSH connection"))
         else:
             for job in self.queue:
-                if job.verified == "Waiting":
+                if job.verified == "Waiting" and not job.move:
                     job.verified = ""
-            self.log("Files will no longer be checked after transfer")
+            self.log("Files will no longer be checked after transfer"
+                     + ("; moved files still are" if any(job.move for job in self.queue) else ""))
 
     def set_compress(self, enabled):
         if enabled == self.compress:
@@ -1373,6 +1378,10 @@ class FileManager:
         waiting = [job for job in self.queue if job.verified == "Waiting"]
         for job in waiting:
             job.verified = "Not checked"
+        moves = [job for job in waiting if job.move]
+        if moves:
+            count = moves[0].name if len(moves) == 1 else f"{len(moves)} files"
+            self.log(f"Kept the original{'s' * (len(moves) != 1)} of {count}: moves need a checked copy")
         if waiting:
             count = waiting[0].name if len(waiting) == 1 else f"{len(waiting)} files"
             self.log(f"{reason}; {count} not checked" if reason == "Checks cancelled"
@@ -1387,6 +1396,8 @@ class FileManager:
             except (OSError, ValueError, RuntimeError) as error:
                 for job in jobs:
                     job.verified = "Not checked"
+                if any(job.move for job in jobs):
+                    self.log("Kept the originals of the files being moved: they could not be checked")
                 count = jobs[0].name if len(jobs) == 1 else f"{len(jobs)} files"
                 if self.verify_cancel.is_set():
                     self.log(f"Stopped checking {count}")
@@ -1396,7 +1407,9 @@ class FileManager:
             else:
                 for result in results:
                     self.record_check(*result)
+                self.remove_originals([job for job in jobs if job.move and job.verified == "Verified"])
             self.verify_task = None
+        self.poll_moves()
         if not start_next or self.verify_task or self.managed is None or self.starting:
             return
         group, size = [], 0
@@ -1428,13 +1441,92 @@ class FileManager:
                      f"Local  {job.local}: {local}\nRemote {job.remote}: {remote}\n"
                      "The file may have changed during the transfer, or the copy is damaged. "
                      "Delete the copy and transfer it again.")
+        if job.move and job.verified != "Verified":
+            self.log(f"Kept the original of {job.name}: the copy was not confirmed, so it was not moved")
+
+    def move_source(self, job):
+        """Where a moved file came from: the remote path of a download, the local one of an upload."""
+        return job.remote if job.direction == "Get" else str(job.local)
+
+    def emptied_folders(self, jobs):
+        """Folders of moved folders that may be empty once these jobs' originals are gone,
+        deepest first: each one's parents up to the moved folder, which is included."""
+        folders = set()
+        for job in jobs:
+            if not job.move_root:
+                continue
+            path = PurePosixPath(self.move_source(job))
+            root = PurePosixPath(job.move_root)
+            current = path if job.entry.directory else path.parent
+            while current.is_relative_to(root):
+                folders.add(current)
+                if current == root:
+                    break
+                current = current.parent
+        return [str(folder) for folder in sorted(folders, key=lambda folder: len(folder.parts), reverse=True)]
+
+    def remove_originals(self, jobs):
+        """Delete what moved jobs were copied from: their copies have been checked, or for empty
+        folders created. Emptied folders of a moved folder go too; anything still in one stays."""
+        if not jobs:
+            return
+        for direction in ("Put", "Get"):
+            group = [job for job in jobs if job.direction == direction]
+            if not group:
+                continue
+            files = [self.move_source(job) for job in group if not job.entry.directory]
+            folders = self.emptied_folders(group)
+            if direction == "Put":
+                failed = []
+                for job, path in [(job, self.move_source(job)) for job in group if not job.entry.directory]:
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        failed.append(f"{path}: {error.strerror or error}")
+                for folder in folders:
+                    try:
+                        os.rmdir(folder)
+                    except OSError:
+                        pass    # not empty: something in it was not moved
+                self.report_moved(group, failed)
+                self.local_changed = True
+            elif self.managed is not None:
+                task = self.verifier.submit(self.managed.remove_moved, files, folders, self.verify_cancel)
+                self.move_tasks.append((task, group))
+            else:
+                self.log("Kept the originals of the moved files: the SSH connection is gone")
+
+    def poll_moves(self):
+        for task, jobs in [item for item in self.move_tasks if item[0].done()]:
+            self.move_tasks.remove((task, jobs))
+            try:
+                failed = task.result()
+            except (OSError, ValueError, RuntimeError) as error:
+                self.log(f"Could not delete the originals of the moved files: {error}", str(error))
+                continue
+            self.report_moved(jobs, [f"{path}: could not delete it" for path in failed])
+            self.refresh_needed = True
+
+    def report_moved(self, jobs, failed):
+        files = [job for job in jobs if not job.entry.directory]
+        for problem in failed:
+            self.log(f"Moved file kept on its side too: {problem}")
+        moved = len(files) - len(failed)
+        if moved > 0:
+            where = "server" if jobs[0].direction == "Get" else "local folder"
+            self.log(f"Moved {files[0].name if moved == len(files) == 1 else f'{moved} files'}: "
+                     f"the original{'s' * (moved != 1)} on the {where} deleted after checking")
 
     def finish_job(self, job, details=""):
         job.end("Done")
-        if self.verify and not job.entry.directory:
+        if (self.verify or job.move) and not job.entry.directory:
             job.verified = "Waiting" if self.managed is not None else "Not checked"
             if self.managed is None:
                 self.log(f"Could not check {job.name}: shared-file servers offer no way to check files")
+        if job.move and job.entry.directory:
+            self.remove_originals([job])    # an empty folder, now made on the other side
         if job.entry.directory:
             self.log(f"Created folder {job.destination}")
         else:
@@ -1478,6 +1570,8 @@ class FileManager:
                 job.local.mkdir(parents=True, exist_ok=True)
                 job.end("Done")
                 self.log(f"Created folder {job.local}")
+                if job.move:
+                    self.remove_originals([job])
             except OSError as error:
                 job.end("Failed", f"Could not create the folder: {error.strerror or error}")
                 self.log(f"Could not create folder {job.local}: {error.strerror or error}")
@@ -1742,12 +1836,20 @@ class FileManager:
                 or any(expansion.rush for expansion in self.expansions)):
             self.set_queue_running(True)
 
-    def enqueue(self, from_remote, entry, rush=False):
+    def enqueue(self, from_remote, entry, rush=False, move=False):
+        """Queue a file or folder to copy to the other side; with move, the original is deleted
+        once the copy is checked with SHA-256 and matches."""
         if entry is None or entry.name == "..":
             self.log("Select a file or folder to transfer")
             return
+        if move and (self.direct or not self.managed or self.starting):
+            self.log("Moving needs an SSH connection, to check each copy before the original is deleted")
+            return
+        if move and not from_remote and os.path.islink(self.local_dir / entry.name):
+            self.log(f"Not moving {entry.name}: it is a link; copy it instead")
+            return
         if entry.directory:
-            self.enqueue_folder(from_remote, entry, rush)
+            self.enqueue_folder(from_remote, entry, rush, move)
             return
         if from_remote:
             if not self.direct and (not self.managed or self.starting):
@@ -1777,9 +1879,9 @@ class FileManager:
             direction = "Put"
         try:
             job = Transfer(direction, entry, local, remote, priority=len(PRIORITIES) - 1 if rush else NORMAL_PRIORITY,
-                           rush=rush)
+                           rush=rush, move=move)
             if self.add_job(job):
-                self.log(f"Queued {direction} {entry.name}" + (" to go next" if rush else ""))
+                self.log(f"Queued {'move' if move else direction} {entry.name}" + (" to go next" if rush else ""))
         except ValueError as error:
             self.log(str(error))
 
@@ -1802,7 +1904,7 @@ class FileManager:
         self.queue.append(job)
         return True
 
-    def enqueue_folder(self, from_remote, entry, rush=False):
+    def enqueue_folder(self, from_remote, entry, rush=False, move=False):
         if not self.managed or self.starting:
             self.log("Shared-file servers have no folders to download" if self.direct and from_remote
                      else "Connect over SSH before queuing a folder")
@@ -1815,7 +1917,8 @@ class FileManager:
             task = self.browser.submit(self.managed.walk, str(remote), self.expand_cancel)
         else:
             task = self.browser.submit(walk_local, local, self.expand_cancel)
-        self.expansions.append(Expansion(task, "Get" if from_remote else "Put", entry.name, local, remote, rush))
+        self.expansions.append(Expansion(task, "Get" if from_remote else "Put", entry.name, local, remote, rush,
+                                         move))
         self.log(f"Listing {remote if from_remote else local} to queue its files")
 
     def finish_expansions(self):
@@ -1846,7 +1949,9 @@ class FileManager:
             try:
                 added = self.add_job(Transfer(expansion.direction, entry, local, str(remote), label=label,
                                               priority=len(PRIORITIES) - 1 if expansion.rush else NORMAL_PRIORITY,
-                                              rush=expansion.rush))
+                                              rush=expansion.rush, move=expansion.move,
+                                              move_root=str(expansion.remote if download else expansion.local)
+                                              if expansion.move else ""))
             except ValueError:
                 unsendable.append(label)
                 continue
@@ -1861,7 +1966,7 @@ class FileManager:
                  f"{duplicates} already queued" if duplicates else "",
                  f"{len(tree.skipped)} links or special files skipped" if tree.skipped else "",
                  f"{len(unsendable)} with names Tsunami cannot send skipped" if unsendable else ""]
-        verb = "download" if download else "upload"
+        verb = "move" if expansion.move else "download" if download else "upload"
         summary = f"Queued {queued} file{'s' * (queued != 1)} from {expansion.name} to {verb}"
         details = "\n".join([*(f"Skipped link or special file: {path}" for path in tree.skipped),
                               *(f"Skipped (name not supported by Tsunami): {path}" for path in unsendable)])

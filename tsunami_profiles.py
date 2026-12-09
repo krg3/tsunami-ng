@@ -240,6 +240,31 @@ class ServerProfiles:
         self.modify(change)
         return bookmark
 
+    def update_bookmark(self, site_name, previous, bookmark):
+        """Replace the bookmark named previous with bookmark, keeping its place."""
+        bookmark = bookmark.checked()
+
+        def change(tree):
+            site = tree.site(site_name)
+            if site is None:
+                raise ValueError(f"Site {site_name!r} no longer exists")
+            names = [item.name for item in site.bookmarks]
+            if previous not in names:
+                raise ValueError(f"Bookmark {previous!r} no longer exists")
+            if bookmark.name != previous and bookmark.name in names:
+                raise ValueError(f"Site {site_name!r} already has a bookmark named {bookmark.name!r}")
+            site.bookmarks[names.index(previous)] = bookmark
+        self.modify(change)
+        return bookmark
+
+    def delete_bookmark(self, site_name, name):
+        def change(tree):
+            site = tree.site(site_name)
+            if site is None or not any(item.name == name for item in site.bookmarks):
+                raise ValueError(f"Bookmark {name!r} no longer exists")
+            site.bookmarks[:] = [item for item in site.bookmarks if item.name != name]
+        self.modify(change)
+
     def _locked(self):
         lock = os.open(self.lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
         stream = os.fdopen(lock, "w")
