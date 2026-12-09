@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           tsunami-ng
-Version:        %{?pkg_version}%{!?pkg_version:2.2}
+Version:        %{?pkg_version}%{!?pkg_version:2.3}
 Release:        1%{?dist}
 Summary:        Fast file transfers over encrypted UDP
 License:        GPL-3.0-or-later
@@ -74,6 +74,10 @@ make -f Makefile.tui install DESTDIR=%{buildroot} PYCOMPILE=1
 %{_datadir}/icons/hicolor/512x512/apps/tsunami-ng.png
 
 %changelog
+* Thu Dec 10 2026 krg3 <krg3@users.noreply.github.com> - 2.3-1
+- Terminal interface: queue with rates, ETA and actions; confirm quitting with transfers
+- Several sessions to one server at once
+
 * Thu Dec 10 2026 krg3 <krg3@users.noreply.github.com> - 2.2-1
 - Packets sized to the path (VPNs), rate control for long round trips
 - Terminal interface: move (F7), delete (F8), bookmarks, SSH prompts in a window

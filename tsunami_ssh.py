@@ -377,7 +377,7 @@ class RemoteSession:
                 raise RuntimeError("SSH did not acknowledge remote shutdown") from None
 
     @contextmanager
-    def forward_download(self, cancel):
+    def forward_download(self, cancel, remote_port):
         args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         if cancel.is_set():
@@ -389,7 +389,7 @@ class RemoteSession:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
-            route = f"127.0.0.1:{port}:127.0.0.1:{self.port}"
+            route = f"127.0.0.1:{port}:127.0.0.1:{remote_port}"
             try:
                 run_client([*args, "forward", "-L", route, *target], Event(), timeout=10)
                 break
@@ -431,8 +431,10 @@ class RemoteSession:
             cd /
             exec 3<&0
             # --punch lets a client behind NAT open the UDP path; without a punch the
-            # server falls back to sending to the SSH client address.
-            setsid "$HOME/.tsunami-ng/{daemon}" --managed --punch --port={self.port} \
+            # server falls back to sending to the SSH client address. Its TCP port is on
+            # loopback and reached through SSH, so any free one does, and other sessions
+            # to this server (another window, another user) each get their own.
+            setsid "$HOME/.tsunami-ng/{daemon}" --managed --punch --port=0 \
                 --upload-receiver="$receiver" ${{work:+"--managed-dir=$work"}} {files} </dev/null &
             server=$!
             stop() {{
@@ -449,16 +451,19 @@ class RemoteSession:
             try:
                 with self.remote_process(script, secret, output, "download") as process:
                     deadline = time.monotonic() + 8
-                    ready = str(self.port).encode("ascii")
+                    remote_port = None
                     while process.poll() is None and not cancel.is_set():
-                        if ready in os.pread(output.fileno(), 16384, 0).splitlines():
+                        # The server prints the port it listens on as a line of its own.
+                        remote_port = next((int(line) for line in os.pread(output.fileno(), 16384, 0).splitlines()
+                                            if line.strip().isdigit()), None)
+                        if remote_port is not None:
                             break
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Remote Tsunami sender did not open its TCP listener")
                         cancel.wait(0.1)
                     else:
                         raise RuntimeError("Cancelled" if cancel.is_set() else "Remote sender exited")
-                    with self.forward_download(cancel) as forwarded_port:
+                    with self.forward_download(cancel, remote_port) as forwarded_port:
                         try:
                             probe("127.0.0.1", forwarded_port, secret)
                         except (OSError, RuntimeError, ValueError) as error:

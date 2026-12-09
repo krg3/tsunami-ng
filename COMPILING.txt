@@ -173,7 +173,12 @@ Desktop and terminal file managers
  whose copy cannot be checked or differs stays where it was. F8 deletes
  the marked items, or the current one, after asking. On a remote file,
  Enter queues a download. F3 opens the queue, F3 again the log, and F9
- opens the menu. Ctrl+F filters the current
+ opens the menu. The queue shows each transfer's progress, rate and time
+ left, and the status line the same for the file under way. Tab moves
+ between the panes and the open queue; there Insert or Space marks
+ transfers, Del removes them, r retries failed ones, + and - change the
+ priority of waiting ones and c clears the finished ones. F10 asks
+ before quitting while transfers are waiting or running. Ctrl+F filters the current
  pane by name as you type: the arrow keys, Insert and F5 work on the
  matches, Enter closes the box and keeps the filter, and Esc clears it.
  Press ? or F1 for a window listing the keys.

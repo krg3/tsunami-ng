@@ -16,7 +16,8 @@ import threading
 import time
 import unicodedata
 
-from tsunami_manager import FileManager, file_size, handle_termination, launch_options, printable
+from tsunami_manager import (PRIORITIES, FileManager, duration, file_size, handle_termination, launch_options,
+                             printable, transfer_rate)
 from tsunami_profiles import Bookmark, Connection
 
 
@@ -113,6 +114,8 @@ HELP = (
     ("F8", "delete the marked items, or the current one, after asking"),
     ("Transfers", None),
     ("F3", "show the transfer queue; F3 again shows the log, then closes it"),
+    ("Tab", "into the queue: Ins or Space marks, Del removes, r retries, +/- priority"),
+    ("c", "in the queue: clear the finished transfers from it"),
     ("x", "cancel the current transfer; Retry resumes it later"),
     ("v", "check transfers with SHA-256 (on or off)"),
     ("z", "compress large files when both sides can (on or off)"),
@@ -258,6 +261,10 @@ class TerminalManager(FileManager):
         self.log_offset = 0
         self.queue_offset = 0
         self.drawer = None
+        self.in_drawer = False      # keys go to the queue or log below the panes (Tab gets there)
+        self.queue_index = 0        # the queue's cursor, by position, and the job it is on
+        self.queue_current = None
+        self.queue_marks = set()    # ids of the jobs marked in the queue
         self.focus = 0
         self.marks = [set(), set()]
         self.pane_paths = None
@@ -857,8 +864,11 @@ class TerminalManager(FileManager):
         return None if answer is None else answer[0]
 
     def delete_items(self):
-        """F8: delete the marked items, or the current one, after asking."""
-        if self.drawer:
+        """F8: delete the marked items, or the current one, after asking. In the queue, F8
+        takes the selected transfers off it instead."""
+        if self.in_drawer:
+            if self.drawer == "Queue":
+                self.queue_action("remove")
             return
         side = self.focus
         pane = self.pane()
@@ -1110,8 +1120,7 @@ class TerminalManager(FileManager):
         return self.remote if self.focus else self.local
 
     def activate(self):
-        if self.drawer:
-            self.drawer = None
+        if self.in_drawer:
             return
         entry = self.pane().current
         if entry and entry.directory:
@@ -1121,7 +1130,7 @@ class TerminalManager(FileManager):
 
     def copy(self, move=False):
         """F5 copies the marked items, or the current one, to the other side; F7 moves them."""
-        if self.drawer:
+        if self.in_drawer:
             return
         pane = self.pane()
         marked = [entry for entry in pane.all_entries if entry.name in self.marks[self.focus]]
@@ -1132,8 +1141,12 @@ class TerminalManager(FileManager):
 
     def mark(self):
         """Insert: mark or unmark the file or folder under the cursor, then move down."""
+        if self.in_drawer:
+            if self.drawer == "Queue":
+                self.queue_action("mark")
+            return
         pane = self.pane()
-        if self.drawer or not pane.current or pane.current.name == "..":
+        if not pane.current or pane.current.name == "..":
             pane.move(1)
             return
         marks = self.marks[self.focus]
@@ -1146,7 +1159,10 @@ class TerminalManager(FileManager):
 
     def invert_marks(self):
         """*: mark everything unmarked in the pane and unmark the rest."""
-        if self.drawer:
+        if self.in_drawer:
+            if self.drawer == "Queue":
+                ids = {id(job) for job in self.queue}
+                self.queue_marks = (ids - self.queue_marks) | (self.queue_marks - ids)
             return
         # Only what the pane shows: marks hidden by a filter stay as they are.
         names = {entry.name for entry in self.pane().entries if entry.name != ".."}
@@ -1197,12 +1213,121 @@ class TerminalManager(FileManager):
 
     def toggle_drawer(self, name):
         self.drawer = None if self.drawer == name else name
+        self.in_drawer = self.drawer is not None
         self.log_offset = self.queue_offset = 0
 
     def cycle_drawer(self):
-        """F3: the queue, then the log, then neither."""
+        """F3: the queue, then the log, then neither. What opens takes the keys; Tab gives
+        them back to the panes."""
         self.drawer = {None: "Queue", "Queue": "Log"}.get(self.drawer)
-        self.log_offset = self.queue_offset = 0
+        self.in_drawer = self.drawer is not None
+        self.log_offset = 0
+
+    def may_quit(self):
+        """Whether to quit: at once when nothing is going on, else only if confirmed."""
+        active = [job for job in self.queue if job.status in ("Queued", "Receiving", "Sending")]
+        checking = [job for job in self.queue if job.verified in ("Waiting", "Checking")]
+        if not active and not checking and not self.move_tasks and not self.expansions:
+            return True
+        running = sum(job.status in ("Receiving", "Sending") for job in active)
+        waiting = len(active) - running
+        parts = [f"{running} transfer{'s' * (running != 1)} running" if running else "",
+                 f"{waiting} waiting" if waiting else "",
+                 f"{len(checking)} to check" if checking else ""]
+        lines = ["Quit with " + ", ".join(part for part in parts if part) + "?"
+                 if any(parts) else "Quit while files are still being listed or moved?",
+                 "Running transfers stop; what arrived is kept, and queuing", "the file again resumes it."]
+        if any(job.move for job in active + checking):
+            lines.append("Files being moved keep their originals.")
+        return self.confirm("Quit", lines)
+
+    def close_drawer(self):
+        self.drawer, self.in_drawer = None, False
+
+    def queue_jobs(self):
+        """The queue as shown: transfers under way, then those waiting in the order they will
+        go, then the finished ones, latest first."""
+        running = [job for job in self.queue if job.status in ("Receiving", "Sending")]
+        waiting = sorted(((job.rush, job.priority, -index, job) for index, job in enumerate(self.queue)
+                          if job.status == "Queued"), key=lambda item: item[:3], reverse=True)
+        finished = sorted((job for job in self.queue
+                           if job.status not in ("Queued", "Receiving", "Sending")), key=lambda job: -job.ended)
+        return running + [item[3] for item in waiting] + finished
+
+    def queue_cursor(self, jobs):
+        """Keep the cursor on the same job as the queue changes order; returns its position."""
+        if not jobs:
+            self.queue_index, self.queue_current = 0, None
+            return 0
+        if self.queue_current is not None and any(job is self.queue_current for job in jobs):
+            self.queue_index = next(index for index, job in enumerate(jobs) if job is self.queue_current)
+        self.queue_index = max(0, min(self.queue_index, len(jobs) - 1))
+        self.queue_current = jobs[self.queue_index]
+        return self.queue_index
+
+    def move_queue_cursor(self, amount):
+        jobs = self.queue_jobs()
+        self.queue_cursor(jobs)
+        if jobs:
+            self.queue_index = max(0, min(len(jobs) - 1, self.queue_index + amount))
+            self.queue_current = jobs[self.queue_index]
+
+    def queue_action(self, action):
+        """Act on the marked transfers in the queue, or the one under the cursor."""
+        jobs = self.queue_jobs()
+        self.queue_cursor(jobs)
+        chosen = [job for job in jobs if id(job) in self.queue_marks] or jobs[self.queue_index:self.queue_index + 1]
+        if action == "mark":
+            if self.queue_current is not None:
+                self.queue_marks ^= {id(self.queue_current)}
+                self.move_queue_cursor(1)
+            return
+        if not chosen:
+            self.log("The queue is empty")
+            return
+        if action == "remove":
+            running = [job for job in chosen if job.status in ("Receiving", "Sending")]
+            self.remove_jobs(chosen)
+            if running:
+                self.log(f"{running[0].name} is being transferred: x cancels it, then Del removes it")
+        elif action == "retry":
+            if not any(job.status in ("Failed", "Cancelled") for job in chosen):
+                self.log("Only failed or cancelled transfers can be retried")
+            self.retry(chosen)
+        elif action in ("up", "down"):
+            step = 1 if action == "up" else -1
+            waiting = [job for job in chosen if job.status == "Queued"]
+            if not waiting:
+                self.log("Only waiting transfers have a priority to change")
+            for job in waiting:
+                self.set_priority([job], max(0, min(len(PRIORITIES) - 1, job.priority + step)))
+            return      # keep the marks, to change the priority again
+        self.queue_marks.clear()
+
+    def queue_row(self, job, marked):
+        """One transfer as a row of the queue: the columns of QUEUE_HEADING, then its name. The
+        rate is the last few seconds' for a transfer under way and the average for a finished
+        one; the ETA is for those under way."""
+        active = job.status in ("Receiving", "Sending")
+        folder = job.entry.directory
+        status = job.status + (f" {job.note}" if job.note else "")
+        if active and not folder:
+            progress, rate = f"{job.percent:.0f}%", transfer_rate(job.rate)
+            eta = duration(job.eta) if job.eta is not None else ""
+        elif job.status == "Done" and not folder:
+            progress, rate, eta = "100%", transfer_rate(job.average), ""
+        else:
+            progress = f"{job.percent:.0f}%" if job.done and not folder else ""
+            rate = eta = ""
+        priority = ("Now" if job.rush else PRIORITIES[job.priority]) if job.status == "Queued" else ""
+        size = "Folder" if folder else file_size(job.entry.size)
+        reason = job.error if job.status in ("Failed", "Cancelled") and job.error != job.status else ""
+        name = job.name + (f"  ({reason})" if reason else "")
+        check = f"{job.verified or '':<12}" if self.verify or job.move else ""
+        return (f"{'*' if marked else ' '}{'Move' if job.move else job.direction:<4} {status[:13]:<13} "
+                f"{progress:>4} {size:>9} {rate:>11} {eta:>7} {priority:<7} {check}{name}")
+
+    QUEUE_HEADING = " Dir  Status         Done      Size        Rate     ETA Priority "
 
     DOUBLE_CLICK = 0.4      # seconds between two clicks on the same row that make a double click
 
@@ -1249,16 +1374,30 @@ class TerminalManager(FileManager):
             choice = next((index for index, (start, end) in enumerate(self.menu_areas) if start <= column < end), None)
             return None if choice is None else self.menu(choice)
         if self.drawer and row >= self.drawer_top:
+            self.in_drawer = True
+            if row == self.drawer_top:
+                if kind == "click":
+                    self.close_drawer()     # the title bar closes it
+                return None
+            if self.drawer == "Log":
+                if kind in ("up", "down"):
+                    return curses.KEY_UP if kind == "up" else curses.KEY_DOWN
+                return None
             if kind in ("up", "down"):
-                return curses.KEY_UP if kind == "up" else curses.KEY_DOWN
-            if row == self.drawer_top and kind == "click":
-                self.drawer = None
+                self.move_queue_cursor(-3 if kind == "up" else 3)
+                return None
+            index = self.queue_offset + row - self.drawer_top - 2
+            jobs = self.queue_jobs()
+            if row > self.drawer_top + 1 and 0 <= index < len(jobs):
+                self.queue_index, self.queue_current = index, jobs[index]
+                if kind == "right":
+                    self.queue_marks ^= {id(jobs[index])}
             return None
         hit = self.pane_hit(row, column)
         if hit is None:
             return None
         side, index = hit
-        self.drawer = None
+        self.in_drawer = False
         self.focus = side
         pane = self.remote if side else self.local
         if kind in ("up", "down"):
@@ -1279,7 +1418,7 @@ class TerminalManager(FileManager):
         return None
 
     def draw_files(self, pane, path, col, width, edge, side):
-        focused = self.focus == side and not self.drawer
+        focused = self.focus == side and not self.in_drawer
         screen = self.screen
         screen.hline(1, col + 1, curses.ACS_HLINE, width - 2)
         screen.hline(edge, col + 1, curses.ACS_HLINE, width - 2)
@@ -1346,19 +1485,37 @@ class TerminalManager(FileManager):
                 message = ("    " if line.detail else "") + line.message
                 draw(self.screen, row, len(prefix), message, width - len(prefix))
         else:
-            jobs = list(reversed(self.queue))
-            jobs.sort(key=lambda job: job.status not in ("Queued", "Receiving", "Sending"))
-            for row, job in enumerate(jobs[self.queue_offset:self.queue_offset + rows], top + 1):
-                draw(self.screen, row, 0,
-                     f" {'Move' if job.move else job.direction:<4}  {job.status + (' ' + job.note if job.note else ''):<10} "
-                     f"{file_size(job.entry.size):>10}  "
-                     + (f"{job.verified or '':<12} " if self.verify else "") + job.name,
-                     width)
+            jobs = self.queue_jobs()
+            ids = {id(job) for job in jobs}
+            self.queue_marks &= ids
+            cursor = self.queue_cursor(jobs)
+            shown = rows - 1
+            self.queue_offset = max(0, min(self.queue_offset, cursor, max(0, len(jobs) - shown)))
+            self.queue_offset = max(self.queue_offset, cursor - shown + 1)
+            heading = self.QUEUE_HEADING + ("Check       " if self.verify or any(job.move for job in jobs) else "") + "Name"
+            draw(self.screen, top + 1, 0, heading, width, curses.A_BOLD)
+            for row, job in enumerate(jobs[self.queue_offset:self.queue_offset + shown], top + 2):
+                position = row - top - 2 + self.queue_offset
+                style = curses.A_NORMAL
+                if position == cursor:
+                    style = self.selection_style if self.in_drawer else curses.A_REVERSE
+                if id(job) in self.queue_marks:
+                    style |= curses.A_BOLD
+                draw(self.screen, row, 0, fit(self.queue_row(job, id(job) in self.queue_marks), width, pad=True),
+                     width, style)
             if not jobs:
-                draw(self.screen, top + 1, 0, " No transfers yet", width)
-        after = "F3 shows the log" if self.drawer == "Queue" else "F3 closes"
-        draw(self.screen, top, 0, f" {self.drawer}  ·  {after}  ·  Esc closes".ljust(width), width,
-             self.header_style)
+                draw(self.screen, top + 2, 0, " No transfers yet", width)
+        if self.drawer == "Queue":
+            running = [job for job in self.queue if job.status in ("Receiving", "Sending") and job.rate]
+            speed = f"  {transfer_rate(sum(job.rate for job in running))}  ·" if running else ""
+            if self.in_drawer:
+                keys = "Ins marks · Del removes · r retries · x cancels · +/- priority · c clears done · F3 log"
+            else:
+                keys = "Tab selects transfers · F3 log"
+            title = f" Queue ·{speed}  {keys}  ·  Esc closes"
+        else:
+            title = f" Log  ·  F3 closes  ·  {'arrows scroll' if self.in_drawer else 'Tab scrolls it'}  ·  Esc closes"
+        draw(self.screen, top, 0, title.ljust(width), width, self.header_style)
 
     def render(self, show=True):
         """Draw the screen. Windows drawn over it pass show=False and send everything in
@@ -1397,6 +1554,17 @@ class TerminalManager(FileManager):
             pending = sum(job.status == "Queued" for job in self.queue)
             latest = next((line.message for line in reversed(self.messages) if not line.detail), "")
             status = f" {pending} queued"
+            running = [job for job in self.queue if job.status in ("Receiving", "Sending")]
+            if len(running) == 1 and not running[0].entry.directory:
+                job = running[0]
+                status += f"   ·   {job.name} {job.percent:.0f}%"
+                if job.rate:
+                    status += f" at {transfer_rate(job.rate)}"
+                if job.eta is not None:
+                    status += f", {duration(job.eta)} left"
+            elif running:
+                rate = sum(job.rate or 0 for job in running)
+                status += f"   ·   {len(running)} files at {transfer_rate(rate)}" if rate else f"   ·   {len(running)} files"
             if latest:
                 status += f"   ·   {latest}"
             draw(self.screen, height - 2, 0, status, width)
@@ -1548,36 +1716,57 @@ class TerminalManager(FileManager):
                     continue
             if key == curses.KEY_F9:
                 key = self.menu()
-            if key in (curses.KEY_F10, ord("q")):
+            if key in (curses.KEY_F10, ord("q")) and self.may_quit():
                 return
-            if key in (9, curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT):
-                self.drawer = None
-                self.focus = 1 - self.focus if key in (9, curses.KEY_BTAB) else int(key == curses.KEY_RIGHT)
+            if key in (9, curses.KEY_BTAB):
+                # Local, remote, then the queue or log when one is open, and round again.
+                stops = [(0, False), (1, False)] + ([(self.focus, True)] if self.drawer else [])
+                here = 2 if self.in_drawer else self.focus
+                here = (here + (1 if key == 9 else -1)) % len(stops)
+                if here < 2:
+                    self.focus = here
+                self.in_drawer = here == 2
+            elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                self.in_drawer = False
+                self.focus = int(key == curses.KEY_RIGHT)
             elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
                 page = max(1, self.screen.getmaxyx()[0] // (3 if self.drawer else 2))
                 amount = {curses.KEY_UP: -1, curses.KEY_DOWN: 1,
                           curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page}[key]
-                if self.drawer == "Log":
+                if self.in_drawer and self.drawer == "Log":
                     self.log_offset = max(0, min(len(self.messages) - page, self.log_offset - amount))
-                elif self.drawer == "Queue":
-                    self.queue_offset = max(0, min(len(self.queue) - page, self.queue_offset + amount))
+                elif self.in_drawer and self.drawer == "Queue":
+                    self.move_queue_cursor(amount)
                 else:
                     self.pane().move(amount)
-            elif key in (curses.KEY_HOME, curses.KEY_END) and not self.drawer:
-                pane = self.pane()
-                pane.move(-len(pane.entries) if key == curses.KEY_HOME else len(pane.entries))
+            elif key in (curses.KEY_HOME, curses.KEY_END):
+                if self.in_drawer and self.drawer == "Queue":
+                    self.move_queue_cursor(-len(self.queue) if key == curses.KEY_HOME else len(self.queue))
+                elif self.in_drawer:
+                    self.log_offset = max(0, len(self.messages) - 3) if key == curses.KEY_HOME else 0
+                else:
+                    pane = self.pane()
+                    pane.move(-len(pane.entries) if key == curses.KEY_HOME else len(pane.entries))
+            elif self.in_drawer and self.drawer == "Queue" and key in (
+                    ord(" "), curses.KEY_DC, ord("d"), ord("r"), ord("R"), ord("+"), ord("="), ord("-"), ord("c")):
+                if key == ord("c"):
+                    self.clear_finished()
+                else:
+                    self.queue_action({ord(" "): "mark", curses.KEY_DC: "remove", ord("d"): "remove",
+                                       ord("r"): "retry", ord("R"): "retry", ord("+"): "up", ord("="): "up",
+                                       ord("-"): "down"}[key])
             elif key in (10, 13, curses.KEY_ENTER):
                 self.activate()
             elif key == curses.KEY_IC:
                 self.mark()
             elif key == 27:
                 if self.drawer:
-                    self.drawer = None
+                    self.close_drawer()
                 else:
                     self.pane().set_filter("")
             elif key in (ord("?"), curses.KEY_F1):
                 self.show_help()
-            elif key == 6 and not self.drawer:     # Ctrl+F narrows the pane to matching names
+            elif key == 6 and not self.in_drawer:  # Ctrl+F narrows the pane to matching names
                 self.filtering = self.focus
             elif key == curses.KEY_F2 and self.screen.getmaxyx()[0] >= 3:
                 self.connect()
@@ -1613,6 +1802,8 @@ def main():
     parser, options = launch_options(__doc__)
     try:
         signal.signal(signal.SIGTERM, handle_termination)
+        # A closed terminal window: stop and clean up as for SIGTERM.
+        signal.signal(signal.SIGHUP, handle_termination)
         curses.wrapper(lambda screen: TerminalManager(screen, *options).run())
     except (OSError, curses.error) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
