@@ -6,15 +6,18 @@ use std::fmt;
 pub enum Msg {
     /// Client: proof that it knows the passphrase.
     Confirm { proof: Vec<u8> },
-    /// Server: its own proof, and the block size it sends in.
+    /// Server: its own proof, and the largest block size it sends in.
     Welcome { proof: Vec<u8>, block_size: u32 },
     /// Client: the UDP port it receives on, whether it can punch through NAT, and the
     /// most bytes per second it wants (0 for no limit).
     Hello { udp_port: u16, punch: bool, max_rate: u64 },
     /// Server: the UDP port to punch to, or 0 for none.
     Ready { punch_port: u16 },
-    /// Server: where it will send, for diagnostics.
-    PunchResult { text: String },
+    /// Server: where it will send, for diagnostics, and the largest of the path probes it
+    /// sent just before, in UDP payload bytes.
+    PunchResult { text: String, probe: u16 },
+    /// Client: the block size to send in, from the largest probe that arrived.
+    Path { block_size: u32 },
     List,
     Listing { entries: Vec<(Vec<u8>, u64)> },
     /// Client: send a file. With resume_size equal to the file's size, the server starts
@@ -122,7 +125,7 @@ impl Msg {
             Msg::Welcome { proof, block_size } => w.u8(2).bytes(proof).u32(*block_size),
             Msg::Hello { udp_port, punch, max_rate } => w.u8(3).u16(*udp_port).u8(*punch as u8).u64(*max_rate),
             Msg::Ready { punch_port } => w.u8(4).u16(*punch_port),
-            Msg::PunchResult { text } => w.u8(5).bytes(text.as_bytes()),
+            Msg::PunchResult { text, probe } => w.u8(5).bytes(text.as_bytes()).u16(*probe),
             Msg::List => w.u8(6),
             Msg::Listing { entries } => {
                 w.u8(7).u32(entries.len() as u32);
@@ -150,6 +153,7 @@ impl Msg {
             Msg::Finished { file, packets, resent } => w.u8(15).u32(*file).u64(*packets).u64(*resent),
             Msg::Fail { message } => w.u8(16).bytes(message.as_bytes()),
             Msg::Bye => w.u8(17),
+            Msg::Path { block_size } => w.u8(18).u32(*block_size),
         };
         w.0
     }
@@ -161,7 +165,7 @@ impl Msg {
             2 => Msg::Welcome { proof: r.bytes()?, block_size: r.u32()? },
             3 => Msg::Hello { udp_port: r.u16()?, punch: r.u8()? != 0, max_rate: r.u64()? },
             4 => Msg::Ready { punch_port: r.u16()? },
-            5 => Msg::PunchResult { text: r.text()? },
+            5 => Msg::PunchResult { text: r.text()?, probe: r.u16()? },
             6 => Msg::List,
             7 => {
                 let n = r.count(12)?;
@@ -190,6 +194,7 @@ impl Msg {
             15 => Msg::Finished { file: r.u32()?, packets: r.u64()?, resent: r.u64()? },
             16 => Msg::Fail { message: r.text()? },
             17 => Msg::Bye,
+            18 => Msg::Path { block_size: r.u32()? },
             _ => return Err(DecodeError),
         };
         if !r.0.is_empty() {
@@ -210,7 +215,8 @@ mod tests {
             Msg::Welcome { proof: vec![9; 32], block_size: 1400 },
             Msg::Hello { udp_port: 5000, punch: true, max_rate: 12345 },
             Msg::Ready { punch_port: 7 },
-            Msg::PunchResult { text: "sending to x".into() },
+            Msg::PunchResult { text: "sending to x".into(), probe: 1440 },
+            Msg::Path { block_size: 1352 },
             Msg::List,
             Msg::Listing { entries: vec![(b"a".to_vec(), 1), (vec![0xff, 0], 2)] },
             Msg::Get { file: 3, name: b"/x/y".to_vec(), resume_offset: 10, resume_size: 20 },

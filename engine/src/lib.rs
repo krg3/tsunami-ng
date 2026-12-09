@@ -14,9 +14,12 @@ pub mod ranges;
 
 /// The TCP port a server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 46224;
-/// Bytes of file data in each UDP packet. With the header and tag a packet is 1440 bytes,
-/// which fits a 1500-byte path over IPv4 or IPv6, PPPoE and most tunnels included.
+/// The most file data in one UDP packet. With the header and tag a packet is then 1440
+/// bytes, which fits a 1500-byte path over IPv4 or IPv6. Paths through tunnels (WireGuard,
+/// IPsec, PPPoE) carry less, so each session probes the path and may use smaller blocks.
 pub const BLOCK_SIZE: usize = 1400;
+/// The least file data in one packet: a 576-byte packet, which every IPv4 path carries.
+pub const MIN_BLOCK_SIZE: usize = 576 - 28 - HEADER_LEN - TAG_LEN;
 /// The cleartext header before each packet's encrypted data; it is authenticated too.
 pub const HEADER_LEN: usize = 24;
 /// The authentication tag after each packet's encrypted data.
@@ -27,6 +30,7 @@ pub const MAX_BLOCK_SIZE: usize = 16384;
 /// Packet kinds, the first header byte.
 pub const KIND_DATA: u8 = 1;
 pub const KIND_PUNCH: u8 = 2;
+pub const KIND_PROBE: u8 = 3;
 
 /// Lines for the file managers, which read them from the receiver's standard error.
 pub const PROGRESS_MARKER: &str = "TSUNAMI-NG-PROGRESS";
@@ -66,6 +70,24 @@ impl Header {
             block: u64::from_be_bytes(packet[16..24].try_into().unwrap()),
         })
     }
+}
+
+/// The UDP payload sizes the sender probes the path with, largest first: the full packet,
+/// then what fits common links and tunnels (each an MTU less 28 bytes of IPv4 and UDP
+/// headers, or 48 for IPv6), down to the smallest packet there is.
+pub fn probe_sizes() -> Vec<usize> {
+    let full = HEADER_LEN + BLOCK_SIZE + TAG_LEN;
+    let mut sizes = vec![full];
+    for mtu in [1500usize, 1492, 1480, 1460, 1440, 1420, 1400, 1380, 1360, 1340, 1300, 1280, 1240, 1200, 1100, 1000, 576] {
+        for overhead in [28, 48] {
+            let size = mtu - overhead;
+            if size < full && size >= HEADER_LEN + MIN_BLOCK_SIZE + TAG_LEN && !sizes.contains(&size) {
+                sizes.push(size);
+            }
+        }
+    }
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes
 }
 
 /// The number of blocks of block_size a file of size bytes takes.
@@ -115,6 +137,18 @@ pub fn human_rate(bytes_per_second: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_sizes_cover_common_paths() {
+        let sizes = probe_sizes();
+        assert_eq!(sizes[0], HEADER_LEN + BLOCK_SIZE + TAG_LEN);
+        assert!(sizes.windows(2).all(|w| w[0] > w[1]), "largest first, no repeats");
+        // WireGuard (MTU 1420) over IPv4 and IPv6, and the IPv6 minimum (1280).
+        for size in [1392, 1372, 1232] {
+            assert!(sizes.contains(&size), "{size}");
+        }
+        assert_eq!(*sizes.last().unwrap(), HEADER_LEN + MIN_BLOCK_SIZE + TAG_LEN);
+    }
 
     #[test]
     fn header_round_trip() {

@@ -17,7 +17,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,8 +30,8 @@ use tsunami_ng_engine::msg::Msg;
 use tsunami_ng_engine::net::{self, RecvBatch};
 use tsunami_ng_engine::ranges::{Bitmap, Written};
 use tsunami_ng_engine::{
-    block_count, block_len, human_rate, human_size, Header, BATCH_MARKER, DEFAULT_PORT, HEADER_LEN, KIND_DATA, KIND_PUNCH,
-    MAX_BLOCK_SIZE, PROGRESS_MARKER, RESUMED_MARKER, SAVED_MARKER, TAG_LEN, VERSION,
+    block_count, block_len, human_rate, human_size, Header, BATCH_MARKER, DEFAULT_PORT, HEADER_LEN, KIND_DATA, KIND_PROBE,
+    KIND_PUNCH, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, PROGRESS_MARKER, RESUMED_MARKER, SAVED_MARKER, TAG_LEN, VERSION,
 };
 
 const FEEDBACK_EVERY: Duration = Duration::from_millis(20);
@@ -264,6 +264,15 @@ impl Client {
             return Err("The server answered hello with something else".into());
         };
         let stop = Arc::new(AtomicBool::new(false));
+        // The server probes the path while it waits for the punch; listen from now on.
+        let largest = Arc::new(AtomicUsize::new(0));
+        let listening = Arc::new(AtomicBool::new(true));
+        let listener = {
+            let socket = socket.try_clone().map_err(|e| e.to_string())?;
+            let cipher = Cipher::new(&self.keys.data);
+            let (largest, listening) = (Arc::clone(&largest), Arc::clone(&listening));
+            thread::spawn(move || listen_for_probes(socket, cipher, largest, listening))
+        };
         let mut puncher = None;
         if let (true, Some(host)) = (punch_port != 0, punch_host) {
             match (host.as_str(), punch_port).to_socket_addrs().map(|mut a| a.next()) {
@@ -281,10 +290,31 @@ impl Client {
         if let Some(puncher) = puncher {
             let _ = puncher.join();
         }
-        let Msg::PunchResult { text } = result? else {
-            return Err("The server did not say where it sends UDP".into());
-        };
+        let outcome = result.and_then(|msg| match msg {
+            Msg::PunchResult { text, probe } => Ok((text, probe as usize)),
+            _ => Err("The server did not say where it sends UDP".into()),
+        });
+        // Probes go out just before the answer, but may arrive a little after it.
+        let grace = Instant::now() + self.rtt.max(Duration::from_millis(300));
+        while outcome.as_ref().is_ok_and(|(_, top)| largest.load(Ordering::Relaxed) < *top) && Instant::now() < grace {
+            thread::sleep(Duration::from_millis(5));
+        }
+        listening.store(false, Ordering::Relaxed);
+        let _ = listener.join();
+        let (text, _) = outcome?;
         eprintln!("{text}");
+        let largest = largest.load(Ordering::Relaxed);
+        // None arrived: UDP may not get through at all, which the transfer will report;
+        // if some does, the smallest blocks give it the best chance.
+        let block_size = largest.saturating_sub(HEADER_LEN + TAG_LEN).clamp(MIN_BLOCK_SIZE, self.block_size);
+        if block_size < self.block_size {
+            eprintln!(
+                "The path carries {}-byte UDP packets; receiving {block_size}-byte blocks",
+                HEADER_LEN + block_size + TAG_LEN
+            );
+        }
+        self.send(&Msg::Path { block_size: block_size as u32 })?;
+        self.block_size = block_size;
         net::set_timeout(&socket, Duration::from_millis(5)).map_err(|e| e.to_string())?;
         self.socket = Some(socket);
         Ok(())
@@ -407,10 +437,13 @@ impl Client {
         let mut any = false;
         let mut last_feedback = began;
         let mut last_progress = began;
-        // Since the last feedback: bytes and packets that arrived, and gaps found.
-        let (mut bytes, mut packets, mut gaps) = (0u64, 0u64, 0u64);
-        let (mut duplicates, mut forged) = (0u64, 0u64);
-        let mut counted_duplicates = 0u64;
+        // Bytes that arrived since the last feedback.
+        let mut bytes = 0u64;
+        // Loss, from the session sequence number each packet carries: of the numbers sent
+        // after the highest seen at the last feedback (seq_base), how many arrived. Unlike
+        // gaps in block numbers this counts resends too, and as soon as they are lost.
+        let (mut seq_base, mut seq_high, mut seq_arrived): (Option<u64>, u64, u64) = (None, 0, 0);
+        let mut forged = 0u64;
         let mut random = Random::new();
         let mut link = self.link_mbits.map(Link::new);
         let fail = |client: &mut Client, message: String| -> Outcome {
@@ -455,8 +488,10 @@ impl Client {
                 if packet.len() != HEADER_LEN + length + TAG_LEN {
                     continue;
                 }
+                if seq_base.is_some_and(|base| header.seq > base) {
+                    seq_arrived += 1;
+                }
                 if have.get(header.block) {
-                    duplicates += 1;
                     bytes += packet.len() as u64;
                     continue;
                 }
@@ -465,10 +500,16 @@ impl Client {
                     forged += 1;
                     continue;
                 };
+                if seq_base.is_none() {
+                    // The first packet of this file; earlier numbers went to other files.
+                    seq_base = Some(header.seq - 1);
+                    seq_arrived = 1;
+                }
+                // Only authentic numbers move the mark, so forged packets cannot fake loss.
+                seq_high = seq_high.max(header.seq);
                 have.set(header.block);
                 run.push(header.block, plain, writer);
                 bytes += (HEADER_LEN + length + TAG_LEN) as u64;
-                packets += 1;
                 any = true;
                 highest = Some(highest.map_or(header.block, |h| h.max(header.block)));
             }
@@ -484,21 +525,25 @@ impl Client {
                 let limit = if end_seen { blocks } else { highest.map_or(start, |h| (h + 1).saturating_sub(REORDER)) };
                 let interval = now - last_feedback;
                 let mut ranges = Vec::new();
-                gaps += nack.collect(&have, limit, bytes, interval, now, &mut ranges);
+                nack.collect(&have, limit, bytes, interval, now, &mut ranges);
+                let lost = seq_base.map_or(0, |base| seq_high.saturating_sub(base).saturating_sub(seq_arrived));
+                let arrived = seq_arrived;
+                if seq_base.is_some() {
+                    (seq_base, seq_arrived) = (Some(seq_high), 0);
+                }
                 let feedback = Msg::Feedback {
                     file: file_id,
                     interval_us: interval.as_micros().min(u32::MAX as u128) as u32,
                     received_bytes: bytes,
-                    arrived: (packets + duplicates - counted_duplicates).min(u32::MAX as u64) as u32,
-                    lost: gaps.min(u32::MAX as u64) as u32,
+                    arrived: arrived.min(u32::MAX as u64) as u32,
+                    lost: lost.min(u32::MAX as u64) as u32,
                     have: have.count(),
                     ranges,
                 };
                 if let Err(e) = self.send(&feedback) {
                     return Err(Outcome::Failed(e));
                 }
-                (bytes, packets, gaps) = (0, 0, 0);
-                counted_duplicates = duplicates;
+                bytes = 0;
                 last_feedback = now;
             }
             if self.progress && now - last_progress >= PROGRESS_EVERY {
@@ -536,6 +581,24 @@ impl Client {
             details += &format!(", {forged} forged packets dropped");
         }
         Ok(details)
+    }
+}
+
+/// Note the largest authentic path probe that arrives, until told to stop.
+fn listen_for_probes(socket: UdpSocket, cipher: Cipher, largest: Arc<AtomicUsize>, listening: Arc<AtomicBool>) {
+    let _ = net::set_timeout(&socket, Duration::from_millis(5));
+    let mut buffer = vec![0u8; HEADER_LEN + MAX_BLOCK_SIZE + TAG_LEN];
+    while listening.load(Ordering::Relaxed) {
+        let Ok(length) = socket.recv(&mut buffer) else { continue };
+        let packet = &mut buffer[..length];
+        let Some(header) = Header::read(packet) else { continue };
+        if header.kind != KIND_PROBE || header.file != 0 || header.block != length as u64 {
+            continue;
+        }
+        let (head, body) = packet.split_at_mut(HEADER_LEN);
+        if cipher.open(0, header.seq, head, body).is_some() {
+            largest.fetch_max(length, Ordering::Relaxed);
+        }
     }
 }
 
@@ -592,17 +655,15 @@ impl Nack {
         }
     }
 
-    /// Add ranges to ask for to out; returns how many blocks were newly found missing.
-    fn collect(&mut self, have: &Bitmap, limit: u64, bytes: u64, interval: Duration, now: Instant, out: &mut Vec<(u64, u32)>) -> u64 {
+    /// Add ranges to ask for to out.
+    fn collect(&mut self, have: &Bitmap, limit: u64, bytes: u64, interval: Duration, now: Instant, out: &mut Vec<(u64, u32)>) {
         if interval.as_secs_f64() > 0.0 {
             let measured = bytes as f64 / interval.as_secs_f64();
             self.rate = (0.75 * self.rate + 0.25 * measured).max(125_000.0);
         }
-        let mut found = 0;
         if limit > self.frontier {
             let (reached, listed) = have.missing(self.frontier, limit, MAX_RANGES, out);
             self.frontier = reached;
-            found = listed;
             self.asked += listed;
         }
         if self.sweep.is_none() && now >= self.next_sweep {
@@ -624,7 +685,6 @@ impl Nack {
                 self.sweep = Some((reached, to));
             }
         }
-        found
     }
 
     /// The next sweep covers what was asked for until now, once the server has had time

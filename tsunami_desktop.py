@@ -120,7 +120,6 @@ class JobList:
     statuses: tuple
     columns: tuple
     row: object
-    tooltip: int            # column whose full text shows when hovering a row
     newest_first: bool      # finished lists show the latest at the top
     verified: int = -1      # column of the checksum result, shown only while checks are on
 
@@ -172,10 +171,10 @@ def queue_row(job):
 
 
 JOB_LISTS = (
-    JobList("queue", "Transfer queue", ("Queued", "Receiving", "Sending"), QUEUE_COLUMNS, queue_row, 2, False),
-    JobList("completed", "Completed", ("Done",), COMPLETED_COLUMNS, completed_row, 2, True,
+    JobList("queue", "Transfer queue", ("Queued", "Receiving", "Sending"), QUEUE_COLUMNS, queue_row, False),
+    JobList("completed", "Completed", ("Done",), COMPLETED_COLUMNS, completed_row, True,
             verified=len(COMPLETED_COLUMNS) - 1),
-    JobList("failed", "Failed", ("Failed", "Cancelled"), FAILED_COLUMNS, failed_row, 6, True),
+    JobList("failed", "Failed", ("Failed", "Cancelled"), FAILED_COLUMNS, failed_row, True),
 )
 
 

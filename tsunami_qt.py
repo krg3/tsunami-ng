@@ -936,6 +936,9 @@ class JobView:
         self.view = tree([title for title, _ in spec.columns])
         for index, (_title, width) in enumerate(spec.columns):
             self.view.setColumnWidth(index, width)
+        # As in a spreadsheet: double-clicking the divider after a heading fits the column
+        # to its widest text, heading included.
+        self.view.header().sectionHandleDoubleClicked.connect(self.view.resizeColumnToContents)
         self.view.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(lambda position: manager.job_menu(self, position))
@@ -953,7 +956,6 @@ class JobView:
         jobs = self.spec.jobs(queue)
         rows = tuple(self.spec.row(job) for job in jobs)
         identities = [id(job) for job in jobs]
-        tip = self.spec.tooltip
         if identities == self.identities:
             # Same jobs in the same order: update only the rows that changed, such as progress.
             for item, new, old in zip(self.items, rows, self.rows):
@@ -961,7 +963,6 @@ class JobView:
                     for column, (value, previous) in enumerate(zip(new, old)):
                         if value != previous:
                             item.setText(column, value)
-                    item.setToolTip(tip, new[tip])
                     item.show_verified()
             self.rows = rows
         elif rows != self.rows or identities != self.identities:
@@ -971,7 +972,6 @@ class JobView:
             self.items = [QueueItem(row, job, self.spec.verified) for row, job in zip(rows, jobs)]
             self.view.addTopLevelItems(self.items)
             for item in self.items:
-                item.setToolTip(tip, item.text(tip))
                 item.setSelected(id(item.job) in selected)
             self.rows, self.identities = rows, identities
         return len(jobs)

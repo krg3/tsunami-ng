@@ -23,7 +23,7 @@ use tsunami_ng_engine::msg::Msg;
 use tsunami_ng_engine::net::{self, MAX_BURST};
 use tsunami_ng_engine::{
     block_count, block_len, human_rate, human_size, show, Header, BLOCK_SIZE, DEFAULT_PORT, HEADER_LEN, KIND_DATA,
-    KIND_PUNCH, TAG_LEN, VERSION,
+    KIND_PROBE, KIND_PUNCH, MIN_BLOCK_SIZE, TAG_LEN, VERSION, probe_sizes,
 };
 
 /// Rates in bytes per second.
@@ -36,7 +36,7 @@ const PUNCH_WAIT: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_secs(2);
 const GIVE_UP: Duration = Duration::from_secs(60);
 /// How far back the baseline loss is looked for, and the packets a rate decision needs.
-const LOSS_WINDOW: Duration = Duration::from_secs(3);
+const BASELINE_WINDOW: Duration = Duration::from_secs(10);
 const MIN_SAMPLE: u64 = 300;
 
 #[derive(Default)]
@@ -268,6 +268,8 @@ struct Session<'a> {
     gso: bool,
     max_rate: f64,
     rtt: Duration,
+    /// File data in each packet: as much as the path carries without fragmenting.
+    block_size: usize,
     /// Each data packet's number in the session; never repeats, so neither do nonces.
     seq: u64,
 }
@@ -302,6 +304,7 @@ fn session(stream: TcpStream, config: &Config) -> Result<(), String> {
         gso: false,
         max_rate: config.max_rate,
         rtt,
+        block_size: BLOCK_SIZE,
         seq: 0,
     };
     let result = session.run();
@@ -374,7 +377,7 @@ impl<'a> Session<'a> {
         }
         let socket = net::bind_udp().map_err(|e| format!("could not open a UDP socket: {e}"))?;
         net::set_buffers(&socket, 1 << 20, 8 << 20);
-        self.gso = net::enable_gso(&socket, HEADER_LEN + BLOCK_SIZE + TAG_LEN);
+        net::set_no_fragment(&socket);
         if max_rate > 0 {
             self.max_rate = self.max_rate.min(max_rate as f64).max(MIN_RATE);
         }
@@ -397,9 +400,55 @@ impl<'a> Session<'a> {
         if self.config.verbose || self.config.punch {
             eprintln!("{}: {text}", self.peer);
         }
-        self.destination = Some(net::reachable(&socket, destination.unwrap_or(fallback)));
+        let to = net::reachable(&socket, destination.unwrap_or(fallback));
+        let sizes = probe_sizes();
+        self.probe(&socket, to, &sizes);
+        self.send(&Msg::PunchResult { text, probe: sizes[0] as u16 })?;
+        let block_size = match self.control.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(Msg::Path { block_size })) => block_size as usize,
+            Ok(Ok(Msg::Fail { message })) => return Err(format!("the client gave up: {message}")),
+            Ok(Ok(other)) => return Err(format!("expected the path's block size, got {other:?}")),
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => return Err("the client did not say what the path carries".into()),
+        };
+        if !(MIN_BLOCK_SIZE..=BLOCK_SIZE).contains(&block_size) {
+            return Err(format!("the client asked for an unusable block size of {block_size}"));
+        }
+        if self.config.verbose || block_size < BLOCK_SIZE {
+            eprintln!(
+                "{}: the path carries {}-byte packets; sending {block_size}-byte blocks",
+                self.peer,
+                HEADER_LEN + block_size + TAG_LEN
+            );
+        }
+        self.block_size = block_size;
+        self.gso = net::enable_gso(&socket, HEADER_LEN + block_size + TAG_LEN);
+        self.destination = Some(to);
         self.socket = Some(socket);
-        self.send(&Msg::PunchResult { text })
+        Ok(())
+    }
+
+    /// Send a packet of each size in sizes, three times over, for the client to say which
+    /// arrive. Nothing fragments them (see set_no_fragment), so those too big are lost.
+    fn probe(&mut self, socket: &UdpSocket, to: SocketAddr, sizes: &[usize]) {
+        let mut packet = vec![0u8; sizes[0]];
+        for round in 0..3 {
+            if round > 0 {
+                thread::sleep(Duration::from_millis(15));
+            }
+            for &size in sizes {
+                let packet = &mut packet[..size];
+                packet.fill(0);
+                let header = Header { kind: KIND_PROBE, file: 0, seq: self.seq, block: size as u64 };
+                self.seq += 1;
+                let (head, rest) = packet.split_at_mut(HEADER_LEN);
+                header.write(head);
+                let (body, tag) = rest.split_at_mut(size - HEADER_LEN - TAG_LEN);
+                tag.copy_from_slice(&self.data.seal(0, header.seq, head, body));
+                // Too big for this machine's own link: EMSGSIZE, which is an answer too.
+                let _ = socket.send_to(packet, to);
+            }
+        }
     }
 
     fn wait_for_punch(&self, socket: &UdpSocket) -> Option<SocketAddr> {
@@ -454,9 +503,10 @@ impl<'a> Session<'a> {
             return Err(Stop::Refuse(format!("{} is not a regular file", path.display())));
         }
         let size = metadata.len();
-        let blocks = block_count(size, BLOCK_SIZE);
+        let block_size = self.block_size;
+        let blocks = block_count(size, block_size);
         let start = if resume_size == size && resume_offset > 0 && resume_offset <= size {
-            resume_offset / BLOCK_SIZE as u64
+            resume_offset / block_size as u64
         } else {
             0
         };
@@ -466,7 +516,7 @@ impl<'a> Session<'a> {
         if self.config.verbose {
             eprintln!("{}: sending {} ({})", self.peer, path.display(), human_size(size as f64));
         }
-        let mut blaster = Blaster::new(file_id, size, blocks, start, self.max_rate, self.rtt);
+        let mut blaster = Blaster::new(file_id, size, blocks, block_size, start, self.max_rate, self.rtt);
         let began = Instant::now();
         let outcome = blaster.run(self, &file, socket, destination);
         let elapsed = began.elapsed().as_secs_f64().max(1e-6);
@@ -474,14 +524,14 @@ impl<'a> Session<'a> {
             self.send(&Msg::Finished { file: file_id, packets: blaster.packets, resent: blaster.resent })
                 .map_err(Stop::End)?;
             if self.config.verbose || *aborted {
-                let sent = (blocks - start) * BLOCK_SIZE as u64;
+                let sent = (size - (start * block_size as u64).min(size)) as f64;
                 eprintln!(
                     "{}: {} {} in {:.1}s ({}), {} blocks resent{}",
                     self.peer,
                     if *aborted { "stopped" } else { "sent" },
                     path.display(),
                     elapsed,
-                    human_rate(sent as f64 / elapsed),
+                    human_rate(sent / elapsed),
                     blaster.resent,
                     if *aborted { " (the receiver stopped it)" } else { "" }
                 );
@@ -496,6 +546,7 @@ struct Blaster {
     file_id: u32,
     size: u64,
     blocks: u64,
+    block_size: usize,
     start: u64,
     /// The next block never sent.
     next: u64,
@@ -507,16 +558,34 @@ struct Blaster {
     startup: bool,
     /// When the next burst may go.
     due: Instant,
-    /// No decreases until then, so loss from before a decrease is not counted twice.
-    hold: Instant,
-    hold_for: Duration,
+    /// After a decrease: feedback before this time is ignored, as it shows packets sent
+    /// before the decrease; the first sample after it measures the drained path.
+    drain: Option<Instant>,
+    drain_for: Duration,
     /// Whether the rate held sending back since the last feedback.
     limited: bool,
-    /// Feedback gathered toward the next rate decision, and recent losses.
+    /// Feedback gathered toward the next rate decision.
     sample: Sample,
-    losses: VecDeque<(Instant, f64)>,
+    /// Loss measured on the drained path, which is random loss (a lossy link) rather than
+    /// a full path, and the baseline taken from it.
+    drained: VecDeque<(Instant, f64)>,
+    baseline: f64,
+    /// The loss that led to the last decrease, and whether it was itself measured on the
+    /// drained path: loss that stays about that high after a decrease is the link's own.
+    trigger: Option<f64>,
+    chained: bool,
+    /// Whether startup was under way before the decreases that loss led to, to go back to
+    /// when the loss turns out to be the link's own.
+    startup_before: bool,
+    /// What the path carried in recent samples (delivered, plus its usual random loss),
+    /// over a couple of round trips: increases never go far past it.
+    carried: VecDeque<(Instant, f64)>,
+    carried_for: Duration,
     debug: bool,
+    /// TSUNAMI_NG_DEBUG=all: log every rate decision, not five a second.
+    every: bool,
     debug_at: Instant,
+    began: Instant,
     sent_bytes: u64,
     since: Instant,
     last_feedback: Instant,
@@ -528,12 +597,13 @@ struct Blaster {
 }
 
 impl Blaster {
-    fn new(file_id: u32, size: u64, blocks: u64, start: u64, max_rate: f64, rtt: Duration) -> Blaster {
+    fn new(file_id: u32, size: u64, blocks: u64, block_size: usize, start: u64, max_rate: f64, rtt: Duration) -> Blaster {
         let now = Instant::now();
         Blaster {
             file_id,
             size,
             blocks,
+            block_size,
             start,
             next: start,
             queue: VecDeque::new(),
@@ -541,20 +611,28 @@ impl Blaster {
             max_rate,
             startup: true,
             due: now,
-            hold: now,
-            hold_for: (rtt * 2).max(Duration::from_millis(40)),
+            drain: None,
+            drain_for: (rtt * 2).max(Duration::from_millis(40)),
             limited: false,
             sample: Sample::default(),
-            losses: VecDeque::new(),
+            drained: VecDeque::new(),
+            baseline: 0.0,
+            trigger: None,
+            chained: false,
+            startup_before: true,
+            carried: VecDeque::new(),
+            carried_for: (rtt * 2).max(Duration::from_millis(100)),
             debug: std::env::var_os("TSUNAMI_NG_DEBUG").is_some(),
+            every: std::env::var_os("TSUNAMI_NG_DEBUG").is_some_and(|v| v == "all"),
             debug_at: now,
+            began: now,
             sent_bytes: 0,
             since: now,
             last_feedback: now,
             end_sent: false,
             packets: 0,
             resent: 0,
-            buffer: vec![0u8; MAX_BURST * (HEADER_LEN + BLOCK_SIZE + TAG_LEN)],
+            buffer: vec![0u8; MAX_BURST * (HEADER_LEN + block_size + TAG_LEN)],
             chosen: Vec::with_capacity(MAX_BURST),
         }
     }
@@ -629,6 +707,13 @@ impl Blaster {
                 self.queue.push_back((start, end));
             }
         }
+        if self.drain.is_some_and(|until| now < until) {
+            self.sample = Sample::default();
+            self.sent_bytes = 0;
+            self.since = now;
+            self.limited = false;
+            return;
+        }
         let sample = &mut self.sample;
         sample.interval_us += interval_us as u64;
         sample.bytes += received_bytes;
@@ -641,9 +726,13 @@ impl Blaster {
         }
     }
 
-    /// Set the rate from a sample of feedback. Loss that stays whatever the rate (a lossy
-    /// link rather than a full one) is the baseline: the 10th percentile of recent samples,
-    /// at most 30%. Loss clearly above it means the path is full.
+    /// Set the rate from a sample of feedback. Loss clearly above the baseline means the
+    /// path is full. The baseline is loss that stays when the rate drops below what the
+    /// path carries (a lossy link rather than a full one): the median of the samples taken
+    /// just after decreases, once the path has drained, over the last few seconds; at most
+    /// 30%. A drained sample with too much loss leads to another decrease, and counts only
+    /// if its loss outlasts that one too. Loss while overfull, startup's included, never
+    /// counts toward it.
     fn adjust(&mut self, now: Instant, sample: Sample) {
         let elapsed = self.since.elapsed().as_secs_f64();
         let sent_rate = if elapsed > 0.0 { self.sent_bytes as f64 / elapsed } else { 0.0 };
@@ -653,34 +742,75 @@ impl Blaster {
         let packets = (sample.arrived + sample.lost) as f64;
         let loss = sample.lost as f64 / packets;
         let delivered = sample.bytes as f64 * 1e6 / sample.interval_us.max(1) as f64;
-        self.losses.push_back((now, loss));
-        while self.losses.front().is_some_and(|(t, _)| now - *t > LOSS_WINDOW) {
-            self.losses.pop_front();
-        }
-        let mut recent: Vec<f64> = self.losses.iter().map(|(_, l)| *l).collect();
-        recent.sort_by(|a, b| a.total_cmp(b));
-        let baseline = recent[recent.len() / 10].min(0.3);
         // Three standard errors of a sample this size, so noise is not taken for a change.
-        let noise = 3.0 * (baseline.max(0.001) * (1.0 - baseline) / packets).sqrt();
-        if loss > baseline + 0.03 + noise {
-            self.startup = false;
-            if now >= self.hold {
-                // Just under what the path carried, so its queue drains; never below half at
-                // a time.
-                let carried = 0.95 * delivered / (1.0 - baseline);
-                self.rate = (self.rate * 0.97).min(carried.max(self.rate * 0.5)).max(MIN_RATE);
-                self.hold = now + self.hold_for;
+        let noise = |baseline: f64| 3.0 * (baseline.max(0.001) * (1.0 - baseline) / packets).sqrt();
+        let too_high = |baseline: f64| loss > baseline + 0.015 + noise(baseline);
+        let drained = self.drain.take().is_some();
+        if drained {
+            let (trigger, chained) = (self.trigger.take(), std::mem::take(&mut self.chained));
+            // Loss that hardly fell with the rate: the decreases were for nothing.
+            let false_alarm = if !too_high(self.baseline) {
+                self.drained.push_back((now, loss));
+                trigger.is_some_and(|before| loss >= 0.5 * before)
+            } else if chained && trigger.is_some_and(|before| loss >= 0.7 * before) {
+                // Still too high after a second decrease, so the rate cannot be the cause.
+                self.drained.push_back((now, loss));
+                true
+            } else {
+                // Perhaps the rate is still past the path: decrease again, below.
+                false
+            };
+            if false_alarm {
+                self.startup = self.startup_before;
             }
-        } else if loss <= baseline + 0.01 + noise && limited {
-            let factor = if self.startup { 1.5 } else { 1.02 };
-            // Never far ahead of what actually went out, as when the disk is the limit.
-            self.rate = (self.rate * factor).min((sent_rate * 2.0).max(MIN_RATE)).min(self.max_rate).max(MIN_RATE);
         }
-        if self.debug && now - self.debug_at > Duration::from_millis(200) {
+        while self.drained.len() > 1 && self.drained.front().is_some_and(|(t, _)| now - *t > BASELINE_WINDOW) {
+            self.drained.pop_front();
+        }
+        if !self.drained.is_empty() {
+            let mut recent: Vec<f64> = self.drained.iter().map(|(_, l)| *l).collect();
+            recent.sort_by(|a, b| a.total_cmp(b));
+            self.baseline = recent[recent.len() / 2].min(0.3);
+        }
+        let baseline = self.baseline;
+        let noise = noise(baseline);
+        let carried = delivered / (1.0 - baseline);
+        self.carried.push_back((now, carried));
+        while self.carried.front().is_some_and(|(t, _)| now - *t > self.carried_for) {
+            self.carried.pop_front();
+        }
+        if too_high(baseline) {
+            if !drained {
+                self.startup_before = self.startup;
+            }
+            self.trigger = Some(loss);
+            self.chained = drained;
+            self.startup = false;
+            // Just under what the path carried, so its queue drains. A little too much loss
+            // may be chance, so then never below half at a time; a lot means the rate is far
+            // past the path, so go straight down.
+            let target = 0.95 * carried;
+            let floor = if loss > baseline + 0.2 { 0.0 } else { self.rate * 0.5 };
+            self.rate = (self.rate * 0.97).min(target.max(floor)).max(MIN_RATE);
+            self.drain = Some(now + self.drain_for);
+        } else if loss <= baseline + 0.01 + noise && limited {
+            // In startup the rate may double each round trip: what arrives now was sent a
+            // round trip ago, and twice that is the cap. After it, only a little past what
+            // the path is seen to carry. And never far ahead of what actually went out, as
+            // when the disk is the limit.
+            let (factor, headroom) = if self.startup { (1.5, 2.0) } else { (1.02, 1.1) };
+            let seen = self.carried.iter().map(|(_, c)| *c).fold(0.0, f64::max);
+            self.rate = (self.rate * factor)
+                .min(seen * headroom)
+                .min(sent_rate * 2.0)
+                .min(self.max_rate)
+                .max(MIN_RATE);
+        }
+        if self.debug && (self.every || now - self.debug_at > Duration::from_millis(200)) {
             self.debug_at = now;
             eprintln!(
-                "rate {:.0} Mbit/s, sent {:.0}, delivered {:.0}, loss {:.3} of {} (baseline {:.3}), queue {} ranges, next {}/{}",
-                self.rate * 8e-6, sent_rate * 8e-6, delivered * 8e-6, loss, packets, baseline, self.queue.len(), self.next, self.blocks
+                "{:7.3} rate {:.0} Mbit/s, sent {:.0}, delivered {:.0}, loss {:.3} of {} (baseline {:.3}), queue {} ranges, next {}/{}{}",
+                self.began.elapsed().as_secs_f64(), self.rate * 8e-6, sent_rate * 8e-6, delivered * 8e-6, loss, packets, baseline, self.queue.len(), self.next, self.blocks, if self.drain.is_some() { ", draining" } else { "" }
             );
         }
     }
@@ -688,7 +818,7 @@ impl Blaster {
     /// Pick the next burst of blocks: resends first, then new ones. False if none.
     fn choose(&mut self) -> bool {
         self.chosen.clear();
-        let burst = ((self.rate * 0.0005) as usize / (HEADER_LEN + BLOCK_SIZE + TAG_LEN)).clamp(1, MAX_BURST);
+        let burst = ((self.rate * 0.0005) as usize / (HEADER_LEN + self.block_size + TAG_LEN)).clamp(1, MAX_BURST);
         while self.chosen.len() < burst {
             let block = if let Some(range) = self.queue.front_mut() {
                 let block = range.0;
@@ -706,7 +836,7 @@ impl Blaster {
             };
             self.chosen.push(block);
             // Packets in one send must be the same length, so a short last block ends it.
-            if block_len(block, self.size, BLOCK_SIZE) < BLOCK_SIZE {
+            if block_len(block, self.size, self.block_size) < self.block_size {
                 break;
             }
         }
@@ -715,7 +845,7 @@ impl Blaster {
 
     /// Read the chosen blocks into packets and encrypt them; returns the bytes to send.
     fn fill(&mut self, session: &mut Session, file: &File) -> Result<usize, Stop> {
-        let slot = HEADER_LEN + BLOCK_SIZE + TAG_LEN;
+        let slot = HEADER_LEN + self.block_size + TAG_LEN;
         let mut index = 0;
         while index < self.chosen.len() {
             // Read each run of consecutive blocks with one call, straight into the packets.
@@ -725,7 +855,7 @@ impl Blaster {
             }
             let mut iovecs: Vec<libc::iovec> = (index..end)
                 .map(|i| {
-                    let length = block_len(self.chosen[i], self.size, BLOCK_SIZE);
+                    let length = block_len(self.chosen[i], self.size, self.block_size);
                     libc::iovec {
                         iov_base: self.buffer[i * slot + HEADER_LEN..].as_mut_ptr() as *mut libc::c_void,
                         iov_len: length,
@@ -733,7 +863,7 @@ impl Blaster {
                 })
                 .collect();
             let wanted: usize = iovecs.iter().map(|v| v.iov_len).sum();
-            let offset = self.chosen[index] * BLOCK_SIZE as u64;
+            let offset = self.chosen[index] * self.block_size as u64;
             let mut got = 0usize;
             while got < wanted {
                 // Skip what earlier reads filled.
@@ -773,7 +903,7 @@ impl Blaster {
         }
         let mut length = 0;
         for (i, &block) in self.chosen.iter().enumerate() {
-            let payload = block_len(block, self.size, BLOCK_SIZE);
+            let payload = block_len(block, self.size, self.block_size);
             let packet = &mut self.buffer[i * slot..i * slot + HEADER_LEN + payload + TAG_LEN];
             let header = Header { kind: KIND_DATA, file: self.file_id, seq: session.seq, block };
             session.seq += 1;
@@ -787,7 +917,7 @@ impl Blaster {
     }
 
     fn transmit(&mut self, session: &mut Session, socket: &UdpSocket, destination: SocketAddr, length: usize) -> Result<(), Stop> {
-        let slot = HEADER_LEN + BLOCK_SIZE + TAG_LEN;
+        let slot = HEADER_LEN + self.block_size + TAG_LEN;
         let data = &self.buffer[..length];
         let mut attempts = 0;
         loop {

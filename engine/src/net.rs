@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-/// The most packets sent in one call; with 1440-byte packets that is just under 64 KiB,
-/// the most one GSO send may carry.
+/// The most packets sent in one call; with 1440-byte packets (the largest) that is just
+/// under 64 KiB, the most one GSO send may carry.
 pub const MAX_BURST: usize = 44;
 
 /// A UDP socket on any address and a free port: IPv6 taking IPv4 too where possible.
@@ -71,6 +71,29 @@ pub fn set_buffers(socket: &UdpSocket, receive: usize, send: usize) -> usize {
 
 pub fn set_timeout(socket: &UdpSocket, timeout: Duration) -> io::Result<()> {
     socket.set_read_timeout(Some(timeout))
+}
+
+/// Set the don't-fragment bit on every packet and never fragment locally, whatever the
+/// kernel believes the path's MTU to be: a packet too big for the path is dropped rather
+/// than split. Fragments are lost far more easily than packets (losing either half loses
+/// both, and a receiver's reassembly space soon fills), so the sender probes for a size
+/// that fits instead.
+pub fn set_no_fragment(socket: &UdpSocket) {
+    let fd = socket.as_raw_fd();
+    let probe: libc::c_int = 3; // IP_PMTUDISC_PROBE and IPV6_PMTUDISC_PROBE
+    for (level, name) in [(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER), (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)] {
+        // SAFETY: setsockopt with a pointer to a c_int and its size. The option a socket
+        // does not have (IPv6 on an IPv4 socket) fails harmlessly.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                &probe as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 const SOL_UDP: libc::c_int = 17;

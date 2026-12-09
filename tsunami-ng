@@ -104,7 +104,7 @@ HELP = (
     ("v", "check transfers with SHA-256 (on or off)"),
     ("z", "compress large files when both sides can (on or off)"),
     ("Connection and screen", None),
-    ("F2", "connect: pick a saved server (Enter connects, E edits, D deletes)"),
+    ("F2", "connect: username, host and directory, or a saved server (F5 saves one)"),
     ("F6", "refresh both panes"),
     ("F4", "preferences: colour theme, checks, compression, hidden files"),
     ("F9", "menu bar; F10 or q quits"),
@@ -159,6 +159,7 @@ class TerminalManager(FileManager):
 
     def apply_theme(self):
         self.header_style = self.selection_style = curses.A_REVERSE
+        self.body_style = curses.A_NORMAL
         self.directory_style = curses.A_BOLD
         self.timestamp_style = curses.A_NORMAL
         if not curses.has_colors() or curses.COLORS < 8 or curses.COLOR_PAIRS <= 5:
@@ -172,6 +173,7 @@ class TerminalManager(FileManager):
         self.screen.bkgdset(" ", curses.color_pair(1))
         self.header_style = curses.color_pair(2)
         self.selection_style = curses.color_pair(3)
+        self.body_style = curses.color_pair(1)
         self.directory_style = curses.color_pair(4)
         self.timestamp_style = curses.color_pair(5)
         self.screen.clearok(True)
@@ -208,7 +210,7 @@ class TerminalManager(FileManager):
                 self.save_config()
 
         while True:
-            self.render()
+            self.render(show=False)
             height, width = self.screen.getmaxyx()
             if height < len(rows) + 4 or width < 48:
                 return
@@ -314,102 +316,248 @@ class TerminalManager(FileManager):
             return
         self.select_server()
 
-    def server_fields(self, connection):
-        values = []
-        for title, default in (
-            ("Host or SSH alias", connection.host),
-            ("SSH username (blank uses SSH default)", connection.username),
-            ("SSH port (blank uses SSH default)", str(connection.ssh_port or "")),
-            ("Tsunami port", str(connection.tsunami_port)),
-            ("Start directory (blank uses home)", connection.remote_directory),
-        ):
-            value = self.prompt(f"{title} ", default)
-            if value is None:
-                return None
-            values.append(value)
-        return Connection.from_fields(*values)
-
     def select_server(self):
+        """F2: a window in the middle of the screen to connect from: username, host or IP
+        address, and the directory to start in (blank for the home directory), with the
+        saved servers below it to pick from instead."""
         try:
             profiles = self.profiles.load()
         except (OSError, ValueError) as error:
             self.log(f"Could not read saved servers: {error}")
             profiles = {}
-        position = 0
-        while True:
-            names = [None, *sorted(profiles, key=str.casefold)]
-            position = min(position, len(names) - 1)
-            self.render()
-            height, width = self.screen.getmaxyx()
-            if height < 12 or width < 48:
-                return
-            count = height - 5
-            start = max(0, position - count + 1)
-            draw(self.screen, 1, 0, " Saved servers".ljust(width), width, self.header_style)
-            for row in range(count):
-                index = start + row
-                text = ""
-                if index < len(names):
-                    name = names[index]
-                    text = f" {name}  ·  {profiles[name].target}" if name is not None else " New connection"
-                style = self.selection_style if index == position else self.header_style
-                draw(self.screen, row + 2, 0, fit(text, width, pad=True), width, style)
-            draw(self.screen, height - 3, 0,
-                 " Enter Connect   E Edit   D Delete   Esc Back".ljust(width), width, self.header_style)
-            self.screen.refresh()
-            key = self.screen.getch()
-            if key == curses.KEY_MOUSE:
-                # A click picks a server; a double click connects, as Enter does.
-                event = self.mouse()
-                if event is None or event[0] not in ("click", "double") or not 2 <= event[1] < 2 + count:
-                    continue
-                if start + event[1] - 2 >= len(names):
-                    continue
-                position = start + event[1] - 2
-                if event[0] == "click":
-                    continue
-                key = 10
-            name = names[position]
-            if key in (27, curses.KEY_F2, curses.KEY_F10):
-                return
-            if key in (curses.KEY_UP, curses.KEY_DOWN):
-                position = (position + (1 if key == curses.KEY_DOWN else -1)) % len(names)
-            elif key in (ord("d"), ord("D")) and name is not None:
-                if self.prompt(f"Type {name} to delete it ", "") == name:
-                    try:
-                        self.profiles.delete(name)
-                        profiles = self.profiles.load()
-                    except (OSError, ValueError) as error:
-                        self.log(f"Could not delete profile: {error}")
-                    else:
-                        self.log(f"Deleted {name}")
-            elif key in (10, 13, curses.KEY_ENTER) and name is not None:
-                self.marks[1].clear()
-                self.connect_server(profiles[name])
-                return
-            elif (key in (10, 13, curses.KEY_ENTER) and name is None
-                  or key in (ord("e"), ord("E")) and name is not None):
-                default = profiles[name] if name is not None else Connection(
-                    self.host, self.username, self.ssh_port, self.port, self.remote_directory)
-                try:
-                    settings = self.server_fields(default)
-                    if settings is None:
-                        continue
-                    caption = "Profile name " if name is not None else "Save as (blank connects once) "
-                    new_name = self.prompt(caption, name or "")
-                    if new_name is None:
-                        continue
-                    if new_name or name is not None:
-                        new_name = self.profiles.save(new_name, settings, name)
-                        profiles = self.profiles.load()
-                        self.log(f"Saved {new_name}")
-                except (OSError, ValueError) as error:
-                    self.log(str(error))
-                    continue
-                if name is None:
-                    self.marks[1].clear()
-                    self.connect_server(settings)
+        directory = "" if self.remote_directory in ("", ".") else self.remote_directory
+        values = [self.username or "", self.host or "", directory]
+        labels = ("Username", "Host or IP", "Directory")
+        cursors = [len(value) for value in values]
+        # The ports are not asked for: they stay as last used, or as the chosen saved server
+        # has them (SSH's own config can set the SSH port per host too).
+        ports = (self.ssh_port, self.port)
+        loaded = None           # the saved server the form was filled from, to save over
+        focus = 0 if not values[0] and values[1] else 1
+        message, failed = "", False
+        naming = None           # [name, cursor] while naming a server to save
+        deleting = None         # the saved server waiting for confirmation to delete
+        scroll = 0
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+
+        def form_connection():
+            return Connection.from_fields(values[1], values[0], "" if ports[0] is None else str(ports[0]),
+                                          str(ports[1]), values[2] or ".")
+
+        try:
+            while True:
+                names = sorted(profiles, key=str.casefold)
+                focus = min(focus, 2 + len(names))
+                self.render(show=False)
+                height, width = self.screen.getmaxyx()
+                box = min(width - 2, 66)
+                inner = box - 2
+                shown = min(len(names), max(0, height - 15), 8)
+                total = 8 + (shown + 2 if names else 0)
+                if box < 40 or height < total + 1:
+                    self.log("The window is too small for the Connect window")
                     return
+                top, left = (height - total) // 2, (width - box) // 2
+                label_width = 12
+                field_width = inner - label_width - 4
+                if focus >= 3:
+                    scroll = min(max(scroll, focus - 3 - shown + 1), focus - 3)
+                scroll = max(0, min(scroll, len(names) - shown))
+
+                def line(row, text="", style=None):
+                    draw(self.screen, top + row, left, "│" + fit(text, inner, pad=True) + "│", box,
+                         self.header_style if style is None else style)
+
+                draw(self.screen, top, left, "┌" + " Connect ".center(inner, "─") + "┐", box, self.header_style)
+                line(1)
+                cursor = None
+                for index, label in enumerate(labels):
+                    row = 2 + index
+                    line(row, f"  {label}")
+                    value, position = values[index], cursors[index]
+                    offset = max(0, position - field_width + 1)
+                    style = self.selection_style if focus == index and naming is None else self.body_style
+                    draw(self.screen, top + row, left + 1 + label_width + 2,
+                         fit(value[offset:offset + field_width], field_width, pad=True), field_width, style)
+                    if focus == index:
+                        cursor = (top + row, left + 1 + label_width + 2 + position - offset)
+                hint = "blank for your home directory (~/)" if not values[2] else ""
+                line(5, " " * (label_width + 2) + hint)
+                row = 6
+                if names:
+                    line(row, "  Saved servers", self.header_style | curses.A_BOLD)
+                    for slot in range(shown):
+                        name = names[scroll + slot]
+                        selected = focus == 3 + scroll + slot
+                        line(row + 1 + slot, f"    {name}  ·  {profiles[name].target}",
+                             self.selection_style if selected else None)
+                    line(row + 1 + shown)
+                    row += shown + 2
+                if naming is not None:
+                    status = "  Save as: "
+                    line(row, status + naming[0])
+                    cursor = (top + row, left + 1 + len(status) + naming[1])
+                elif deleting is not None:
+                    line(row, f"  Delete {deleting}? Press y to delete it, any other key keeps it",
+                         self.header_style | curses.A_BOLD)
+                elif message:
+                    line(row, "  " + message, self.header_style | (curses.A_BOLD if failed else 0))
+                elif focus >= 3:
+                    line(row, "  Enter connects · E edits · Del deletes · Esc closes")
+                else:
+                    line(row, "  Enter connects · Tab moves · F5 saves · Esc closes")
+                draw(self.screen, top + row + 1, left, "└" + "─" * inner + "┘", box, self.header_style)
+                try:
+                    if cursor is not None:
+                        curses.curs_set(1)
+                        self.screen.move(*cursor)
+                    else:
+                        curses.curs_set(0)
+                except curses.error:
+                    pass
+                self.screen.refresh()
+                try:
+                    key = self.screen.get_wch()
+                except curses.error:
+                    self.poll_tasks()
+                    continue
+                if key == curses.KEY_RESIZE:
+                    continue
+                if naming is not None:
+                    text, position = naming
+                    if key == "\x1b":
+                        naming = None
+                    elif key in ("\n", "\r", curses.KEY_ENTER):
+                        try:
+                            name = self.profiles.save(text.strip(), form_connection(), loaded)
+                            profiles = self.profiles.load()
+                        except (OSError, ValueError) as error:
+                            message, failed = str(error), True
+                        else:
+                            message, failed, loaded = f"Saved {name}", False, name
+                            self.log(f"Saved {name}")
+                        naming = None
+                    elif key in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                        if position:
+                            naming = [text[:position - 1] + text[position:], position - 1]
+                    elif key == curses.KEY_LEFT:
+                        naming[1] = max(0, position - 1)
+                    elif key == curses.KEY_RIGHT:
+                        naming[1] = min(len(text), position + 1)
+                    elif isinstance(key, str) and key.isprintable():
+                        naming = [text[:position] + key + text[position:], position + 1]
+                    continue
+                if deleting is not None:
+                    if key in ("y", "Y"):
+                        try:
+                            self.profiles.delete(deleting)
+                            profiles = self.profiles.load()
+                        except (OSError, ValueError) as error:
+                            message, failed = f"Could not delete {deleting}: {error}", True
+                        else:
+                            message, failed = f"Deleted {deleting}", False
+                            self.log(f"Deleted {deleting}")
+                            if loaded == deleting:
+                                loaded = None
+                    deleting = None
+                    continue
+                message, failed = "", False
+                if key == curses.KEY_MOUSE:
+                    event = self.mouse()
+                    if event is None or event[0] not in ("click", "double"):
+                        continue
+                    kind, row, column = event
+                    if not (top <= row <= top + total and left <= column < left + box):
+                        return          # a click outside the window closes it
+                    if 2 <= row - top <= 4:
+                        focus = row - top - 2
+                        start = left + 1 + label_width + 2
+                        offset = max(0, cursors[focus] - field_width + 1)
+                        cursors[focus] = max(0, min(len(values[focus]), column - start + offset))
+                        continue
+                    slot = row - top - 7
+                    if names and 0 <= slot < shown:
+                        focus = 3 + scroll + slot
+                        if kind == "double":
+                            key = "\n"
+                        else:
+                            continue
+                    else:
+                        continue
+                if key in ("\x1b", curses.KEY_F2, curses.KEY_F10):
+                    return
+                count = 3 + len(names)
+                if key in ("\t", curses.KEY_DOWN):
+                    focus = (focus + 1) % count
+                elif key in (curses.KEY_BTAB, curses.KEY_UP):
+                    focus = (focus - 1) % count
+                elif key == curses.KEY_PPAGE and focus >= 3:
+                    focus = max(3, focus - shown)
+                elif key == curses.KEY_NPAGE and focus >= 3:
+                    focus = min(count - 1, focus + shown)
+                elif key in ("\n", "\r", curses.KEY_ENTER):
+                    if focus >= 3:
+                        connection = profiles[names[focus - 3]]
+                    else:
+                        try:
+                            connection = form_connection()
+                        except ValueError as error:
+                            message, failed = str(error), True
+                            focus = 1 if "host" in str(error).lower() else focus
+                            continue
+                    self.marks[1].clear()
+                    self.connect_server(connection)
+                    return
+                elif key == curses.KEY_F5:
+                    try:
+                        form_connection()
+                    except ValueError as error:
+                        message, failed = str(error), True
+                        continue
+                    name = loaded or values[1]
+                    naming = [name, len(name)]
+                elif focus >= 3:
+                    name = names[focus - 3]
+                    if key in ("e", "E"):
+                        # Fill the form from the saved server, to change it or save it anew.
+                        chosen = profiles[name]
+                        values = [chosen.username, chosen.host,
+                                  "" if chosen.remote_directory in ("", ".") else chosen.remote_directory]
+                        cursors = [len(value) for value in values]
+                        ports = (chosen.ssh_port, chosen.tsunami_port)
+                        loaded, focus = name, 1
+                        message = f"Editing {name}: F5 saves it, Enter connects"
+                    elif key in (curses.KEY_DC, "d", "D"):
+                        deleting = name
+                else:
+                    value, position = values[focus], cursors[focus]
+                    if key in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                        if position:
+                            values[focus] = value[:position - 1] + value[position:]
+                            cursors[focus] = position - 1
+                    elif key == curses.KEY_DC:
+                        values[focus] = value[:position] + value[position + 1:]
+                    elif key == curses.KEY_LEFT:
+                        cursors[focus] = max(0, position - 1)
+                    elif key == curses.KEY_RIGHT:
+                        cursors[focus] = min(len(value), position + 1)
+                    elif key == curses.KEY_HOME:
+                        cursors[focus] = 0
+                    elif key == curses.KEY_END:
+                        cursors[focus] = len(value)
+                    elif key == "\x15":            # Ctrl+U clears the field
+                        values[focus], cursors[focus] = "", 0
+                    elif isinstance(key, str) and key.isprintable():
+                        values[focus] = value[:position] + key + value[position:]
+                        cursors[focus] = position + 1
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
 
     def pane(self):
         return self.remote if self.focus else self.local
@@ -461,7 +609,7 @@ class TerminalManager(FileManager):
         """A window listing the keys, until Esc, ?, F1, q or a click closes it."""
         top = 0
         while True:
-            self.render()
+            self.render(show=False)
             height, width = self.screen.getmaxyx()
             if height < 12 or width < 48:
                 return
@@ -657,12 +805,15 @@ class TerminalManager(FileManager):
                 draw(self.screen, top + 1, 0, " No transfers yet", width)
         draw(self.screen, top, 0, f" {self.drawer}  ·  Esc closes".ljust(width), width, self.header_style)
 
-    def render(self):
+    def render(self, show=True):
+        """Draw the screen. Windows drawn over it pass show=False and send everything in
+        one refresh; sending the screen first would make the window flicker."""
         self.screen.erase()
         height, width = self.screen.getmaxyx()
         if height < 12 or width < 48:
             draw(self.screen, 0, 0, "Enlarge terminal (48 columns × 12 rows). F10 quits.", width - 1)
-            self.screen.refresh()
+            if show:
+                self.screen.refresh()
             return
         paths = (self.local_dir, (self.ssh_target, self.ssh_port, self.remote_directory))
         if self.pane_paths is not None:
@@ -707,7 +858,8 @@ class TerminalManager(FileManager):
             draw(self.screen, height - 1, col, number, len(number), curses.A_BOLD)
             draw(self.screen, height - 1, col + len(number), label.ljust(size - len(number)),
                  size - len(number), self.header_style)
-        self.screen.refresh()
+        if show:
+            self.screen.refresh()
 
     def menu(self, choice=0):
         menus = (
@@ -725,7 +877,7 @@ class TerminalManager(FileManager):
         item = 0
         while True:
             self.poll_tasks()
-            self.render()
+            self.render(show=False)
             height, width = self.screen.getmaxyx()
             if height < 12 or width < 48:
                 return -1

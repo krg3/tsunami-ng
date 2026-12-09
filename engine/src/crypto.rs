@@ -12,7 +12,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::{agreement, digest, hkdf, hmac};
 
 pub const MAGIC: &[u8; 4] = b"TSNG";
-pub const PROTOCOL: u16 = 2;
+pub const PROTOCOL: u16 = 3;
 pub const HELLO_LEN: usize = 4 + 2 + 32 + 32;
 
 /// Nonce prefixes; the counter after one never repeats under a key.

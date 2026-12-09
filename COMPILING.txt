@@ -28,7 +28,7 @@ Building
 The transfer protocol
 =====================
 
- The engine speaks its own protocol, version 2 of tsunami-ng's; it does
+ The engine speaks its own protocol, version 3 of tsunami-ng's; it does
  not talk to the original Tsunami programs. A session works like this:
 
  - Handshake over TCP. Each side sends an ephemeral X25519 key; keys come
@@ -42,18 +42,25 @@ The transfer protocol
    or replayed control messages end the session; forged data packets are
    dropped. Nonces come from a per-session packet counter, so a block sent
    again is encrypted afresh.
- - The sender sends 1400-byte blocks (1440-byte packets, which fit 1500-
-   byte paths, PPPoE and most tunnels included) at a paced rate, using
-   UDP segmentation offload where the kernel has it (44 packets per call)
+ - Before the first file the sender probes the path with packets of
+   decreasing size that may not be fragmented, and the receiver reports
+   the largest that arrived. Blocks are then as large as the path carries
+   whole: 1400 bytes (1440-byte packets) on a 1500-byte path, less through
+   a VPN such as WireGuard. Packets never fragment, since fragments are
+   lost far more easily than whole packets.
+ - The sender sends blocks at a paced rate, using UDP segmentation offload where the kernel has it (44 packets per call)
    and sendmmsg otherwise. The receiver takes them with recvmmsg, writes
    runs of consecutive blocks from a separate thread, and every 20 ms
    reports over TCP what arrived and which blocks to send again.
- - The rate starts at 500 Mbit/s and grows quickly until loss appears.
-   Loss that stays at the same level whatever the rate (a lossy link) is
-   tolerated, up to 30%; loss above that level means the path is full,
-   and the rate drops to just under what got through. On a full link the
-   rate settles within a few percent of its capacity with about 2% of
-   blocks sent twice.
+ - Each packet carries a sequence number, from which the receiver counts
+   loss as soon as it happens. The rate starts at 500 Mbit/s and may
+   double each round trip until loss appears, never far past what the
+   receiver reports arriving. Loss above the usual level means the path is
+   full, and the rate drops to just under what got through. Loss that
+   stays when the rate drops (a lossy link) becomes the usual level,
+   tolerated up to 30%. On a full link the rate settles within a few
+   percent of its capacity with about 2% of blocks sent twice, on long
+   round trips too.
 
  In managed mode (the file managers' own sessions) tsunamid listens on
  loopback only, reached through SSH forwarding, and needs a passphrase of
@@ -70,7 +77,8 @@ The transfer protocol
  For testing, the receiver reads TSUNAMI_NG_TEST_DROP (packets to drop
  in a million) and TSUNAMI_NG_TEST_LINK (megabits per second of a
  simulated link with a router queue), and the sender prints its rate
- decisions when TSUNAMI_NG_DEBUG is set. TSUNAMI_NG_MAX_RATE, in megabits
+ decisions when TSUNAMI_NG_DEBUG is set (five a second; every one with
+ TSUNAMI_NG_DEBUG=all). TSUNAMI_NG_MAX_RATE, in megabits
  per second, caps the rate of a transfer the receiver starts.
 
 
@@ -134,9 +142,15 @@ Desktop and terminal file managers
  Enter. Select files and click Upload or Download to queue them. The
  Transfer queue and Activity log tabs show transfer status and diagnostics.
 
- In the terminal interface, press F2 to choose a saved profile or create
- a connection. Enter connects, E edits the selected profile, and D
- deletes it. Tab switches between file panes.
+ In the terminal interface, F2 opens the Connect window: enter a
+ username, a host name or IP address, and optionally the directory to
+ start in (blank starts in your home directory), then press Enter. Tab
+ and the arrow keys move between the fields and the saved servers listed
+ below them; Enter on a saved server connects to it, E puts it in the
+ form to change, Del deletes it, and F5 saves the form as a server. The
+ SSH and Tsunami ports stay as last used (or as the saved server has
+ them); set a different SSH port for a host in ~/.ssh/config. Tab
+ switches between file panes.
  Enter opens the highlighted directory, including .. to go up. Insert
  marks or unmarks the file or folder under the cursor and moves down,
  as in Midnight Commander, and * inverts the marks. F5 queues the marked

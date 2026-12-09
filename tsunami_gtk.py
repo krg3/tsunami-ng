@@ -158,6 +158,45 @@ def text_column(view, title, index, width=None):
     return column
 
 
+def autosize_columns(view, columns):
+    """As in a spreadsheet: double-clicking the divider after a column's heading makes the
+    column as wide as the widest text it holds, heading included."""
+    grip = 6     # pixels either side of a divider that count as on it
+
+    def width_needed(column):
+        index = columns.index(column)
+        layout = view.create_pango_layout("")
+        widest = 0
+        for row in view.get_model() or ():
+            text = row[index]
+            if text:
+                layout.set_text(text, -1)
+                widest = max(widest, layout.get_pixel_size()[0])
+        xpad, _ = column.get_cells()[0].get_padding()
+        separator = view.style_get_property("horizontal-separator")
+        button = column.get_button()
+        heading = button.get_preferred_width()[1] if button is not None else 0
+        return max(heading, widest + 2 * xpad + separator + 8, column.get_min_width())
+
+    def pressed(gesture, presses, x, y):
+        if presses != 2 or view.convert_widget_to_bin_window_coords(int(x), int(y))[1] >= 0:
+            return      # not a double click, or not on the headings
+        position, _ = view.convert_widget_to_tree_coords(int(x), int(y))
+        for column in columns:
+            if column.get_visible() and abs(position - column.get_x_offset() - column.get_width()) <= grip:
+                column.set_fixed_width(width_needed(column))
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                return
+
+    # Seen before the headings themselves, which swallow every press on a heading that
+    # does not sort, and before the view starts a drag of the divider.
+    gesture = Gtk.GestureMultiPress(widget=view)
+    gesture.set_button(Gdk.BUTTON_PRIMARY)
+    gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    gesture.connect("pressed", pressed)
+    view.autosize_gesture = gesture     # the view keeps it alive
+
+
 def ask_name(parent, title, action, text="", changed_only=False):
     """Ask for a file or folder name; returns None when cancelled."""
     dialog = Gtk.Dialog(title=title, transient_for=parent, modal=True)
@@ -990,7 +1029,7 @@ class JobView:
         self.verified_column = columns[spec.verified] if spec.verified >= 0 else None
         if self.verified_column is not None:
             self.verified_column.set_cell_data_func(self.verified_column.get_cells()[0], self.verified_cell)
-        self.view.set_tooltip_column(spec.tooltip)
+        autosize_columns(self.view, columns)
         self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
         self.view.connect("button-press-event", self.button_press)
         self.view.connect("popup-menu", lambda _: manager.job_menu(self, None))
