@@ -1,4 +1,4 @@
-"""Read directory attributes over the SFTP v3 subsystem."""
+"""Read directories and make simple changes over the SFTP v3 subsystem."""
 import os
 import selectors
 import stat
@@ -51,7 +51,8 @@ class Packet:
 
 
 class DirectoryReader:
-    INIT, VERSION, CLOSE, OPENDIR, READDIR, REALPATH = 1, 2, 4, 11, 12, 16
+    INIT, VERSION, CLOSE, OPENDIR, READDIR, REMOVE, MKDIR, RMDIR, REALPATH, RENAME = \
+        1, 2, 4, 11, 12, 13, 14, 15, 16, 18
     STATUS, HANDLE, NAME = 101, 102, 104
 
     def __init__(self, process, cancel):
@@ -93,7 +94,7 @@ class DirectoryReader:
             raise ValueError("Unexpected SFTP request ID")
         if response == self.STATUS:
             status = packet.number()
-            if (kind == self.READDIR and status == 1) or (kind == self.CLOSE and status == 0):
+            if (kind == self.READDIR and status == 1) or (expected == self.STATUS and status == 0):
                 return None
             message = os.fsdecode(packet.string())
             raise RuntimeError(f"SFTP: {message or f'status {status}'}")
@@ -101,17 +102,35 @@ class DirectoryReader:
             raise ValueError("Unexpected SFTP response")
         return packet
 
-    def list(self, path):
+    def start(self):
         kind, response = self.exchange(self.INIT, uint(3))
         if kind != self.VERSION or response.number() != 3:
             raise ValueError("Server does not support SFTP v3")
-        resolved = self.request(self.REALPATH, string(os.fsencode(path)), self.NAME)
-        if resolved.number() != 1:
-            raise ValueError("Unexpected SFTP path response")
-        canonical = resolved.string()
-        if not canonical.startswith(b"/"):
-            raise ValueError("SFTP did not return an absolute directory path")
-        handle = self.request(self.OPENDIR, string(canonical), self.HANDLE).string()
+
+    def mkdir(self, path):
+        self.request(self.MKDIR, string(os.fsencode(path)) + uint(0), self.STATUS)
+
+    def rename(self, source, target):
+        self.request(self.RENAME, string(os.fsencode(source)) + string(os.fsencode(target)), self.STATUS)
+
+    def remove(self, path):
+        self.request(self.REMOVE, string(os.fsencode(path)), self.STATUS)
+
+    def rmdir(self, path):
+        self.request(self.RMDIR, string(os.fsencode(path)), self.STATUS)
+
+    def delete(self, path, directory):
+        """Delete a file, or a folder and everything in it. Symbolic links are removed, not followed."""
+        if not directory:
+            self.remove(path)
+            return
+        for name, mode, _ in self.read_directory(os.fsencode(path)):
+            self.delete(f"{path}/{os.fsdecode(name)}", stat.S_ISDIR(mode))
+        self.rmdir(path)
+
+    def read_directory(self, path):
+        """Return (name, mode, size) for every entry but . and .., as the server reports them."""
+        handle = self.request(self.OPENDIR, string(path), self.HANDLE).string()
         entries = []
         while True:
             batch = self.request(self.READDIR, string(handle), self.NAME)
@@ -122,18 +141,34 @@ class DirectoryReader:
                 batch.string()  # Human-readable long name is server-dependent.
                 mode, size = batch.attributes()
                 if name not in (b"", b".", b"..") and b"/" not in name and b"\0" not in name:
-                    if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
-                        entries.append((os.fsdecode(name), size, stat.S_ISDIR(mode)))
+                    entries.append((name, mode, size))
         self.request(self.CLOSE, string(handle), self.STATUS)
+        return entries
+
+    def list(self, path):
+        resolved = self.request(self.REALPATH, string(os.fsencode(path)), self.NAME)
+        if resolved.number() != 1:
+            raise ValueError("Unexpected SFTP path response")
+        canonical = resolved.string()
+        if not canonical.startswith(b"/"):
+            raise ValueError("SFTP did not return an absolute directory path")
+        entries = [(os.fsdecode(name), size, stat.S_ISDIR(mode))
+                   for name, mode, size in self.read_directory(canonical)
+                   if stat.S_ISDIR(mode) or stat.S_ISREG(mode)]
         return os.fsdecode(canonical), entries
 
 
-def list_directory(command, path, cancel):
+def list_directory(command, path, cancel, change=None):
+    """List path, after applying change (a callable taking the reader) if given."""
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors)
         try:
-            return DirectoryReader(process, cancel).list(path)
+            reader = DirectoryReader(process, cancel)
+            reader.start()
+            if change is not None:
+                change(reader)
+            return reader.list(path)
         except (OSError, RuntimeError, ValueError) as error:
             diagnostics = os.fsdecode(os.pread(errors.fileno(), 4096, 0)).strip()
             if diagnostics:

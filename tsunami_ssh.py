@@ -1,5 +1,7 @@
 """Browse and provision a Tsunami peer over a managed OpenSSH connection."""
 from contextlib import contextmanager
+from functools import cache
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -47,6 +49,13 @@ def transfer_name(name):
     if len(os.fsencode(request)) >= 1023:
         raise ValueError("Filename is too long for Tsunami")
     return request
+
+
+@cache
+def versioned_name(prefix, binary):
+    """Name a remote copy after its contents, so a rebuilt binary is installed anew."""
+    digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()[:16]
+    return f"{prefix}-{digest}"
 
 
 def read_output(stream):
@@ -103,6 +112,26 @@ class RemoteSession:
 
     def list(self, directory, cancel):
         return list_directory(self.ssh("sftp", subsystem=True), directory, cancel)
+
+    def make_directory(self, path, directory, cancel):
+        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel,
+                              lambda sftp: sftp.mkdir(path))
+
+    def delete(self, items, directory, cancel):
+        """Delete (path, is_directory) pairs, then list directory."""
+        def change(sftp):
+            for path, is_directory in items:
+                try:
+                    sftp.delete(path, is_directory)
+                except RuntimeError as error:
+                    if cancel.is_set():
+                        raise
+                    raise RuntimeError(f"{path}: {error}") from error
+        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel, change)
+
+    def rename(self, source, target, directory, cancel):
+        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel,
+                              lambda sftp: sftp.rename(source, target))
 
     def provision(self, name, binary, cancel):
         if name in self.binaries:
@@ -235,8 +264,8 @@ class RemoteSession:
     @contextmanager
     def sender(self, source, cancel, probe):
         request = transfer_name(source.name)
-        # Older cached daemons cannot address UDP independently of TCP.
-        daemon = "tsunamid-ssh"
+        # provision() keeps whatever copy is installed, so name each build by its contents.
+        daemon = versioned_name("tsunamid", self.server_binary)
         self.provision(daemon, self.server_binary, cancel)
         secret = secrets.token_hex(32)
         script = f"""
@@ -249,7 +278,9 @@ class RemoteSession:
             printf 'Sending UDP to %s\\n' "$receiver"
             cd {shlex.quote(str(source.parent))}
             exec 3<&0
-            setsid "$HOME/.tsunami-ng/{daemon}" --managed --port={self.port} \
+            # --punch lets a client behind NAT open the UDP path; without a punch the
+            # server falls back to sending to the SSH client address.
+            setsid "$HOME/.tsunami-ng/{daemon}" --managed --punch --port={self.port} \
                 --upload-receiver="$receiver" {shlex.quote(request)} </dev/null &
             server=$!
             stop() {{

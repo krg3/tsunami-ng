@@ -5,19 +5,22 @@ from pathlib import Path, PurePosixPath
 import signal
 import sys
 
-from tsunami_manager import FileManager, file_size, launch_options, printable
+from tsunami_manager import PRIORITIES, FileManager, file_size, launch_options, printable
 from tsunami_profiles import Connection
 
 try:
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
-    from gi.repository import Gdk, GLib, GObject, Gtk, Pango
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Gtk, Pango
 except (ImportError, ValueError) as error:
     if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
         launch_options(__doc__)
     raise SystemExit(f"tsunami-ng-gui: GTK 3 and PyGObject are required ({error})") from None
 
+
+ICON = Path(__file__).resolve().parent / "icons" / "tsunami-ng.png"
 
 STYLE = b"""
 window.tsunami { background: #eef2f5; color: #213348; }
@@ -35,6 +38,17 @@ window.tsunami { background: #eef2f5; color: #213348; }
 .tsunami button.primary:disabled { background: #d5e0e4; color: #486071; }
 .tsunami treeview.view:selected { background: #246b77; color: #fff; }
 """
+
+
+def use_icon():
+    """Give every window the Tsunami NG icon, scaled for each size the desktop asks for."""
+    try:
+        image = GdkPixbuf.Pixbuf.new_from_file(str(ICON))
+    except GLib.Error:
+        Gtk.Window.set_default_icon_name("folder-remote")
+        return
+    Gtk.Window.set_default_icon_list([image.scale_simple(size, size, GdkPixbuf.InterpType.HYPER)
+                                      for size in (16, 24, 32, 48, 64, 128, 256)] + [image])
 
 
 def label(text, style=None):
@@ -68,6 +82,85 @@ def text_column(view, title, index, width=None):
         column.set_min_width(width)
     view.append_column(column)
     return column
+
+
+def ask_name(parent, title, action, text=""):
+    """Ask for a file or folder name; returns None when cancelled."""
+    dialog = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button(action, Gtk.ResponseType.OK).get_style_context().add_class("primary")
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    body = dialog.get_content_area()
+    body.set_border_width(14)
+    body.set_spacing(8)
+    entry = Gtk.Entry(text=text, activates_default=True, width_chars=40)
+    caption = label("Name")
+    caption.set_mnemonic_widget(entry)
+    body.pack_start(caption, False, False, 0)
+    body.pack_start(entry, False, False, 0)
+    ok = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+    entry.connect("changed", lambda _: ok.set_sensitive(bool(entry.get_text()) and entry.get_text() != text))
+    ok.set_sensitive(False)
+    body.show_all()
+    entry.grab_focus()
+    # Select the name without its extension, as file managers do.
+    stem = text.rfind(".")
+    entry.select_region(0, stem if stem > 0 else -1)
+    response = dialog.run()
+    value = entry.get_text()
+    dialog.destroy()
+    return value if response == Gtk.ResponseType.OK else None
+
+
+def select_for_menu(view, event):
+    """Right-click selection: keep a selection that includes the clicked row, else select just it."""
+    view.grab_focus()
+    selection = view.get_selection()
+    hit = view.get_path_at_pos(int(event.x), int(event.y))
+    if hit is None:
+        selection.unselect_all()
+    elif not selection.path_is_selected(hit[0]):
+        selection.unselect_all()
+        selection.select_path(hit[0])
+        view.set_cursor(hit[0], None, False)
+
+
+def popup(menu, widget, event):
+    menu.attach_to_widget(widget)
+    menu.show_all()
+    if event is None:
+        menu.popup_at_widget(widget, Gdk.Gravity.CENTER, Gdk.Gravity.NORTH_WEST, None)
+    else:
+        menu.popup_at_pointer(event)
+
+
+def confirm_delete(parent, entries, remote):
+    """Ask before deleting; returns True to go ahead."""
+    folders = any(entry.directory for entry in entries)
+    if len(entries) == 1:
+        kind = "folder" if folders else "file"
+        question = f"Delete the {kind} “{printable(entries[0].name)}”?"
+    else:
+        question = f"Delete these {len(entries)} items?"
+    where = "the remote server" if remote else "this computer"
+    detail = [f"They will be deleted permanently from {where}." if len(entries) > 1
+              else f"It will be deleted permanently from {where}."]
+    if folders:
+        detail.append("Folders are deleted with everything inside them.")
+    if len(entries) > 1:
+        shown = [printable(entry.name) + ("/" if entry.directory else "") for entry in entries[:8]]
+        if len(entries) > 8:
+            shown.append(f"… and {len(entries) - 8} more")
+        detail.append("\n".join(shown))
+    dialog = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.WARNING,
+                               buttons=Gtk.ButtonsType.NONE, text=question)
+    dialog.format_secondary_text("\n\n".join(detail))
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Delete", Gtk.ResponseType.OK).get_style_context().add_class("destructive-action")
+    dialog.set_default_response(Gtk.ResponseType.CANCEL)
+    response = dialog.run()
+    dialog.destroy()
+    return response == Gtk.ResponseType.OK
 
 
 class SitePane:
@@ -110,6 +203,10 @@ class SitePane:
         selection.set_mode(Gtk.SelectionMode.MULTIPLE)
         selection.connect("changed", lambda _: self.update_controls())
         self.files.connect("row-activated", self.open_file)
+        self.files.connect("button-press-event", self.button_press)
+        self.files.connect("popup-menu", lambda _: self.context_menu(None))
+        self.files.connect("key-press-event", self.key_press)
+        self.menu = None
         file_area = scrolled(self.files)
         file_area.set_min_content_height(115)
 
@@ -126,7 +223,12 @@ class SitePane:
             split.pack2(file_area, resize=True, shrink=False)
             split.set_position(120)
             self.widget.pack_start(split, True, True, 0)
+        self.folder_area = None if self.shared_files else folder_area
         self.update_controls()
+
+    def set_folders_visible(self, visible):
+        if self.folder_area is not None:
+            self.folder_area.set_visible(visible)
 
     @staticmethod
     def icon_column(view, title, icon_index, name_index):
@@ -227,6 +329,71 @@ class SitePane:
             self.manager.open_directory(self.remote, entry)
         else:
             self.manager.enqueue(self.remote, entry)
+
+    def button_press(self, view, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
+            return False
+        select_for_menu(view, event)
+        self.context_menu(event)
+        return True
+
+    def key_press(self, _view, event):
+        if event.keyval == Gdk.KEY_F2:
+            self.rename()
+            return True
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            self.delete()
+            return True
+        return False
+
+    def deletable(self):
+        entries = [entry for entry in self.selected() if entry.name != ".."]
+        return entries if self.manager.can_change(self.remote) else []
+
+    def renamable(self):
+        selected = self.selected()
+        return (selected[0] if self.manager.can_change(self.remote) and len(selected) == 1
+                and selected[0].name != ".." else None)
+
+    def context_menu(self, event):
+        menu = Gtk.Menu()
+        items = (("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.get_sensitive()),
+                 ("Rename…", self.rename, self.renamable() is not None),
+                 ("Delete…", self.delete, bool(self.deletable())),
+                 None,
+                 ("New folder…", self.make_directory, self.manager.can_change(self.remote)))
+        for item in items:
+            if item is None:
+                menu.append(Gtk.SeparatorMenuItem())
+                continue
+            text, action, enabled = item
+            widget = Gtk.MenuItem(label=text)
+            widget.set_sensitive(enabled)
+            widget.connect("activate", lambda _, action=action: action())
+            menu.append(widget)
+        self.menu = menu  # Keep a reference while the menu is open.
+        popup(menu, self.files, event)
+        return True
+
+    def rename(self):
+        entry = self.renamable()
+        if entry is None:
+            return
+        name = ask_name(self.manager.window, "Rename", "Rename", entry.name)
+        if name is not None:
+            self.manager.rename(self.remote, entry, name)
+
+    def delete(self):
+        entries = self.deletable()
+        if entries and confirm_delete(self.manager.window, entries, self.remote):
+            self.manager.delete(self.remote, entries)
+
+    def make_directory(self):
+        if not self.manager.can_change(self.remote):
+            return
+        name = ask_name(self.manager.window, "New folder", "Create")
+        if name is not None:
+            self.manager.make_directory(self.remote, name)
 
     def copy(self):
         for entry in self.selected():
@@ -398,7 +565,6 @@ class DesktopManager(FileManager):
         self.window = Gtk.Window(title="Tsunami NG")
         self.window.set_default_size(1120, 790)
         self.window.set_size_request(720, 590)
-        self.window.set_icon_name("folder-remote")
         self.window.get_style_context().add_class("tsunami")
         self.window.connect("delete-event", self.quit)
         self.window.connect("key-press-event", self.keypress)
@@ -435,6 +601,7 @@ class DesktopManager(FileManager):
         self.status.set_ellipsize(Pango.EllipsizeMode.END)
         body.pack_start(self.status, False, False, 0)
         self.window.show_all()
+        self.apply_folder_trees()
         panes.set_position(self.window.get_allocated_width() // 2)
         self.browser_split.set_position(496)
 
@@ -480,28 +647,74 @@ class DesktopManager(FileManager):
                                False, False, 0)
         hidden = Gtk.CheckButton(label="Hidden files", active=self.show_hidden)
         hidden.connect("toggled", lambda _: self.toggle_hidden())
+        self.folders_toggle = Gtk.CheckButton(label="Folder tree", active=self.show_folders)
+        self.folders_toggle.set_tooltip_text("Show or hide the folder trees (Ctrl+T)")
+        self.folders_toggle.connect("toggled", lambda button: self.set_folder_trees(button.get_active()))
         self.cancel_button = button("Cancel", self.cancel_operation, "process-stop-symbolic")
-        for widget in (button("Refresh", self.refresh, "view-refresh-symbolic"), hidden, self.cancel_button):
+        for widget in (button("Refresh", self.refresh, "view-refresh-symbolic"), hidden, self.folders_toggle,
+                       self.cancel_button):
             actions.pack_start(widget, False, False, 0)
         strip.pack_start(actions, False, False, 0)
         return strip
 
     def transfer_panel(self):
-        self.transfers = Gtk.ListStore(str, str, str, str, str)
+        # The last column holds each row's Transfer, so actions apply to the right job.
+        self.transfers = Gtk.ListStore(str, str, str, str, str, str, object)
         queue = Gtk.TreeView(model=self.transfers)
-        for index, (title, width) in enumerate((("Direction", 108), ("File", 180),
-                                                ("Destination", 250), ("Size", 100), ("Status", 105))):
+        for index, (title, width) in enumerate((("Direction", 108), ("File", 180), ("Destination", 250),
+                                                ("Size", 100), ("Priority", 80), ("Status", 105))):
             text_column(queue, title, index, width)
         queue.set_tooltip_column(2)
+        queue.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        queue.connect("button-press-event", self.queue_button_press)
+        queue.connect("popup-menu", lambda _: self.queue_menu(None))
+        self.queue_view = queue
+        self.queue_popup = None
         panel = Gtk.Notebook()
         panel.set_size_request(-1, 150)
         panel.append_page(scrolled(queue), label("Transfer queue"))
+        self.queue_button = button("", lambda: self.set_queue_running(not self.queue_running))
+        self.queue_button.set_always_show_image(True)
+        self.queue_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.queue_button.set_margin_end(4)
+        self.queue_button.show()
+        panel.set_action_widget(self.queue_button, Gtk.PackType.END)
+        self.queue_button_state = None
         self.activity = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
                                     left_margin=10, right_margin=8, top_margin=6,
                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
         panel.append_page(scrolled(self.activity), label("Activity log"))
         self.panel = panel
         return panel
+
+    def selected_jobs(self):
+        model, paths = self.queue_view.get_selection().get_selected_rows()
+        return [model[path][6] for path in paths]
+
+    def queue_button_press(self, view, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
+            return False
+        select_for_menu(view, event)
+        self.queue_menu(event)
+        return True
+
+    def queue_menu(self, event):
+        jobs = [job for job in self.selected_jobs() if job.status == "Queued"]
+        current = {job.priority for job in jobs}
+        menu = Gtk.Menu()
+        heading = Gtk.MenuItem(label="Priority" if jobs else "Priority (only for queued files)")
+        heading.set_sensitive(False)
+        menu.append(heading)
+        for priority, name in enumerate(PRIORITIES):
+            item = Gtk.CheckMenuItem(label=name, draw_as_radio=True)
+            # Mark the priority only when every selected queued file shares it.
+            item.set_active(current == {priority})
+            item.set_sensitive(bool(jobs))
+            item.connect("activate", lambda _, priority=priority: self.set_priority(jobs, priority))
+            menu.append(item)
+        self.queue_popup = menu  # Keep a reference while the menu is open.
+        popup(menu, self.queue_view, event)
+        return True
 
     def connect(self):
         try:
@@ -530,6 +743,16 @@ class DesktopManager(FileManager):
             self.start_field.set_text(settings.remote_directory)
         self.connect_server(settings)
 
+    def set_folder_trees(self, visible):
+        if visible != self.show_folders:
+            self.show_folders = visible
+            self.config_dirty = True
+        self.apply_folder_trees()
+
+    def apply_folder_trees(self):
+        for view in (self.local_view, self.remote_view):
+            view.set_folders_visible(self.show_folders)
+
     def edit_servers(self):
         ServerDialog(self).run()
 
@@ -545,6 +768,8 @@ class DesktopManager(FileManager):
                 view.path.grab_focus()
         elif ctrl and event.keyval == Gdk.KEY_s and not self.direct:
             self.edit_servers()
+        elif ctrl and event.keyval == Gdk.KEY_t:
+            self.folders_toggle.set_active(not self.folders_toggle.get_active())
         elif ctrl and event.keyval == Gdk.KEY_q:
             self.quit()
         else:
@@ -561,11 +786,16 @@ class DesktopManager(FileManager):
 
         jobs = tuple(("Download" if job.direction == "Get" else "Upload",
                       printable(job.entry.name), printable(job.destination),
-                      file_size(job.entry.size), job.status) for job in self.queue)
+                      file_size(job.entry.size), job.priority_name, job.status) for job in self.queue)
         if jobs != self.jobs_shown:
+            # Rebuilding the rows drops the selection, so restore it by job.
+            selected = {id(job) for job in self.selected_jobs()}
             self.transfers.clear()
-            for row in jobs:
-                self.transfers.append(row)
+            selection = self.queue_view.get_selection()
+            for row, job in zip(jobs, self.queue):
+                position = self.transfers.append((*row, job))
+                if id(job) in selected:
+                    selection.select_iter(position)
             self.jobs_shown = jobs
 
         messages = tuple(self.messages)
@@ -576,7 +806,18 @@ class DesktopManager(FileManager):
             self.messages_shown = messages
         queued = sum(job.status == "Queued" for job in self.queue)
         latest = next((line.message for line in reversed(messages) if not line.detail), "")
-        self.status.set_text(f"{queued} queued" + (f"   ·   {latest}" if latest else ""))
+        paused = "" if self.queue_running else " (queue stopped)"
+        self.status.set_text(f"{queued} queued{paused}" + (f"   ·   {latest}" if latest else ""))
+        if self.queue_button_state != self.queue_running:
+            self.queue_button_state = self.queue_running
+            text, icon, tip = (("Stop queue", "media-playback-pause-symbolic",
+                                "Finish the current transfer, then wait")
+                               if self.queue_running else
+                               ("Start queue", "media-playback-start-symbolic",
+                                "Start transferring queued files"))
+            self.queue_button.set_label(text)
+            self.queue_button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+            self.queue_button.set_tooltip_text(tip)
 
     def tick(self):
         if self.closing:
@@ -645,10 +886,12 @@ def main():
     if os.environ.get("TSUNAMI_NG_ASKPASS") == "1":
         if not Gtk.init_check()[0]:
             return 1
+        use_icon()
         return askpass()
     parser, options = launch_options(__doc__)
     if not Gtk.init_check()[0]:
         parser.exit(1, f"{parser.prog}: could not open a graphical display\n")
+    use_icon()
     app = DesktopManager(*options)
     signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
     signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))

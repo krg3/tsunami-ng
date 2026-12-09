@@ -5,7 +5,7 @@
  * the Tsunami protocol suite.
  *
  * Written by Mark Meiss (mmeiss@indiana.edu).
- * Copyright © 2002 The Trustees of Indiana University.
+ * Copyright Â© 2002 The Trustees of Indiana University.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -50,10 +50,10 @@
  * otherwise.
  *
  * LICENSEE UNDERSTANDS THAT SOFTWARE IS PROVIDED "AS IS" FOR WHICH
- * NO WARRANTIES AS TO CAPABILITIES OR ACCURACY ARE MADE. INDIANA
+ * NOÂ WARRANTIES AS TO CAPABILITIES OR ACCURACY ARE MADE. INDIANA
  * UNIVERSITY GIVES NO WARRANTIES AND MAKES NO REPRESENTATION THAT
  * SOFTWARE IS FREE OF INFRINGEMENT OF THIRD PARTY PATENT, COPYRIGHT,
- * OR OTHER PROPRIETARY RIGHTS.  INDIANA UNIVERSITY MAKES NO
+ * OR OTHER PROPRIETARY RIGHTS.Â  INDIANA UNIVERSITY MAKES NO
  * WARRANTIES THAT SOFTWARE IS FREE FROM "BUGS", "VIRUSES", "TROJAN
  * HORSES", "TRAP DOORS", "WORMS", OR OTHER HARMFUL CODE.  LICENSEE
  * ASSUMES THE ENTIRE RISK AS TO THE PERFORMANCE OF SOFTWARE AND/OR
@@ -72,7 +72,16 @@
 #include <sys/time.h>   /* for struct timeval          */
 #include <stdio.h>      /* for NULL, FILE *, etc.      */
 
-#include "tsunami-cvs-buildnr.h"   /* for the current TSUNAMI_CVS_BUILDNR */
+#include "tsunami-cvs-buildnr.h"
+
+/* UDP hole punching: the client sends PUNCH_MAGIC followed by the nonce the
+ * server gave it over TCP, from its data socket to the server's data socket. */
+#define PUNCH_MAGIC       "TSNGPNCH"
+#define PUNCH_MAGIC_SIZE  8
+#define PUNCH_NONCE_SIZE  16
+#define PUNCH_WAIT_SEC    10
+#define PUNCH_OPENED      0     /* server heard the client and sends to it  */
+#define PUNCH_FALLBACK    1     /* server heard nothing and sends as before */   /* for the current TSUNAMI_CVS_BUILDNR */
 
 
 /*------------------------------------------------------------------------

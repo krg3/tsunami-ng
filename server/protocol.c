@@ -62,6 +62,9 @@
  *========================================================================*/
 
 #include <fcntl.h>
+#include <errno.h>
+#include <netdb.h>
+#include <sys/select.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <stdlib.h>      /* for *alloc() and free()        */
@@ -280,6 +283,139 @@ int ttp_negotiate(ttp_session_t *session)
  * with our pending transfer and receives the destination port number
  * from the client.  Returns 0 on success and non-zero on failure.
  *------------------------------------------------------------------------*/
+#ifndef VSIB_REALTIME
+/*------------------------------------------------------------------------
+ * static int bind_punch_socket(ttp_session_t *session, u_int16_t *port);
+ *
+ * Binds the UDP data socket so a client behind NAT can send to it first.
+ * The TCP port number is tried first so one firewall rule covers both;
+ * otherwise any free port is used.  The bound port is returned in *port
+ * in network byte order.
+ *------------------------------------------------------------------------*/
+static int bind_punch_socket(ttp_session_t *session, u_int16_t *port)
+{
+    struct sockaddr_storage local;
+    socklen_t               length;
+    u_int16_t               choices[2];
+    int                     i;
+
+    choices[0] = session->parameter->tcp_port;
+    choices[1] = 0;
+    for (i = 0; i < 2; ++i) {
+        memset(&local, 0, sizeof(local));
+        if (session->parameter->ipv6_yn) {
+            struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *) &local;
+            ipv6->sin6_family = AF_INET6;
+            ipv6->sin6_addr   = in6addr_any;
+            ipv6->sin6_port   = htons(choices[i]);
+            length = sizeof(*ipv6);
+        } else {
+            struct sockaddr_in *ipv4 = (struct sockaddr_in *) &local;
+            ipv4->sin_family      = AF_INET;
+            ipv4->sin_addr.s_addr = htonl(INADDR_ANY);
+            ipv4->sin_port        = htons(choices[i]);
+            length = sizeof(*ipv4);
+        }
+        if (bind(session->transfer.udp_fd, (struct sockaddr *) &local, length) == 0)
+            break;
+    }
+    if (i == 2)
+        return warn("Could not bind the UDP socket for hole punching");
+    length = sizeof(local);
+    if (getsockname(session->transfer.udp_fd, (struct sockaddr *) &local, &length) < 0)
+        return warn("Could not read the UDP hole punching port");
+    *port = session->parameter->ipv6_yn ? ((struct sockaddr_in6 *) &local)->sin6_port
+                                        : ((struct sockaddr_in *) &local)->sin_port;
+    return 0;
+}
+
+
+/*------------------------------------------------------------------------
+ * static int ttp_punch(ttp_session_t *session, struct sockaddr *address);
+ *
+ * Tells the client which UDP port and nonce to punch with, then waits up
+ * to PUNCH_WAIT_SEC seconds for a matching datagram.  If one arrives, its
+ * source becomes the destination for file data: that is the address and
+ * port a NAT in front of the client mapped the client's data socket to, and
+ * datagrams sent there pass the NAT and any stateful firewall as replies.
+ * If none arrives, *address is left as it was.  The nonce travels only over
+ * the authenticated TCP connection, so another host cannot redirect the
+ * data by sending its own datagram.
+ *------------------------------------------------------------------------*/
+static int ttp_punch(ttp_session_t *session, struct sockaddr *address)
+{
+    u_char                  offer[2 + PUNCH_NONCE_SIZE];
+    u_char                  packet[PUNCH_MAGIC_SIZE + PUNCH_NONCE_SIZE + 1];
+    struct sockaddr_storage source;
+    socklen_t               source_length;
+    struct timeval          now, deadline;
+    u_int16_t               port = 0;
+    u_char                  result = PUNCH_FALLBACK;
+    char                    host[NI_MAXHOST], service[NI_MAXSERV];
+    FILE                   *random;
+    ssize_t                 got;
+
+    if (bind_punch_socket(session, &port) < 0)
+        return -1;
+    random = fopen("/dev/urandom", "r");
+    if (random == NULL)
+        return warn("Could not open /dev/urandom");
+    got = fread(offer + 2, 1, PUNCH_NONCE_SIZE, random);
+    fclose(random);
+    if (got != PUNCH_NONCE_SIZE)
+        return warn("Could not read a hole punching nonce");
+    memcpy(offer, &port, 2);
+    if (full_write(session->client_fd, offer, sizeof(offer)) < (ssize_t) sizeof(offer))
+        return warn("Could not send the hole punching offer");
+
+    gettimeofday(&deadline, NULL);
+    deadline.tv_sec += PUNCH_WAIT_SEC;
+    while (1) {
+        struct timeval wait;
+        fd_set         readable;
+
+        gettimeofday(&now, NULL);
+        if (!timercmp(&now, &deadline, <))
+            break;
+        timersub(&deadline, &now, &wait);
+        FD_ZERO(&readable);
+        FD_SET(session->transfer.udp_fd, &readable);
+        if (select(session->transfer.udp_fd + 1, &readable, NULL, NULL, &wait) < 0) {
+            if (errno == EINTR)
+                continue;
+            return warn("Could not wait for the UDP hole punch");
+        }
+        if (!FD_ISSET(session->transfer.udp_fd, &readable))
+            break;
+        source_length = sizeof(source);
+        got = recvfrom(session->transfer.udp_fd, packet, sizeof(packet), 0,
+                       (struct sockaddr *) &source, &source_length);
+        if (got != PUNCH_MAGIC_SIZE + PUNCH_NONCE_SIZE ||
+            memcmp(packet, PUNCH_MAGIC, PUNCH_MAGIC_SIZE) ||
+            memcmp(packet + PUNCH_MAGIC_SIZE, offer + 2, PUNCH_NONCE_SIZE) ||
+            source.ss_family != address->sa_family ||
+            source_length > sizeof(struct sockaddr_storage))
+            continue;
+        memcpy(address, &source, source_length);
+        session->transfer.udp_length = source_length;
+        result = PUNCH_OPENED;
+        break;
+    }
+
+    if (result == PUNCH_OPENED &&
+        getnameinfo(address, session->transfer.udp_length, host, sizeof(host),
+                    service, sizeof(service), NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+        fprintf(stderr, "UDP hole punch received; sending to %s port %s\n", host, service);
+    else if (result != PUNCH_OPENED)
+        fprintf(stderr, "No UDP hole punch from the client within %d seconds; sending as before\n",
+                PUNCH_WAIT_SEC);
+    if (full_write(session->client_fd, &result, 1) < 1)
+        return warn("Could not send the hole punching result");
+    return 0;
+}
+#endif
+
+
 int ttp_open_port(ttp_session_t *session)
 {
     struct sockaddr    *address;
@@ -287,9 +423,9 @@ int ttp_open_port(ttp_session_t *session)
     u_int16_t           port;
     u_char              ipv6_yn = session->parameter->ipv6_yn;
 
-    /* create the address structure */
+    /* create the address structure, large enough for any address a punch comes from */
     session->transfer.udp_length = ipv6_yn ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
-    address = (struct sockaddr *) malloc(session->transfer.udp_length);
+    address = (struct sockaddr *) calloc(1, sizeof(struct sockaddr_storage));
     if (address == NULL)
 	error("Could not allocate space for UDP socket address");
 
@@ -315,8 +451,18 @@ int ttp_open_port(ttp_session_t *session)
 
     /* open a new datagram socket */
     session->transfer.udp_fd = create_udp_socket(session->parameter);
-    if (session->transfer.udp_fd < 0)
+    if (session->transfer.udp_fd < 0) {
+	free(address);
 	return warn("Could not create UDP socket");
+    }
+
+    #ifndef VSIB_REALTIME
+    if (session->parameter->punch && ttp_punch(session, address) < 0) {
+        close(session->transfer.udp_fd);
+        free(address);
+        return -1;
+    }
+    #endif
 
     /* we succeeded */
     session->transfer.udp_address = address;

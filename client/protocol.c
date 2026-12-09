@@ -61,7 +61,10 @@
  * INFORMATION GENERATED USING SOFTWARE.
  *========================================================================*/
 
+#include <errno.h>
+#include <netdb.h>        /* for getaddrinfo()                     */
 #include <stdlib.h>       /* for *alloc() and free()               */
+#include <sys/select.h>   /* for select()                          */
 #include <string.h>       /* for standard string routines          */
 #include <sys/socket.h>   /* for the BSD socket library            */
 #include <sys/time.h>     /* for gettimeofday()                    */
@@ -267,6 +270,83 @@ int ttp_open_transfer(ttp_session_t *session, const char *remote_filename, const
  * our pending transfer and communicates the port number back to the
  * server.  Returns 0 on success and non-zero on failure.
  *------------------------------------------------------------------------*/
+/*------------------------------------------------------------------------
+ * static int ttp_punch(ttp_session_t *session);
+ *
+ * Reads the server's UDP port and nonce from the control connection and
+ * sends punch datagrams to that port from our data socket until the server
+ * reports over TCP that it heard one (or gave up).  The outgoing datagrams
+ * open a mapping in any NAT or stateful firewall in front of us, so file
+ * data the server sends back to their source address gets through.
+ * Returns 0 on success, whether or not the punch got through.
+ *------------------------------------------------------------------------*/
+static int ttp_punch(ttp_session_t *session)
+{
+    u_char           offer[2 + PUNCH_NONCE_SIZE];
+    u_char           packet[PUNCH_MAGIC_SIZE + PUNCH_NONCE_SIZE];
+    u_char           result;
+    char             service[8];
+    struct addrinfo  hints, *server;
+    struct timeval   now, deadline;
+    int              control = fileno(session->server);
+    int              status;
+
+    if (fread(offer, sizeof(offer), 1, session->server) < 1)
+        return warn("Could not read the UDP hole punching offer");
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = session->parameter->ipv6_yn ? AF_INET6 : AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    snprintf(service, sizeof(service), "%u", ntohs(*(u_int16_t *) offer));
+    status = getaddrinfo(session->parameter->punch_host, service, &hints, &server);
+    if (status) {
+        fprintf(stderr, "Could not resolve %s for UDP hole punching: %s\n",
+                session->parameter->punch_host, gai_strerror(status));
+        server = NULL;
+    } else {
+        fprintf(stderr, "Punching UDP to %s port %s\n", session->parameter->punch_host, service);
+    }
+    memcpy(packet, PUNCH_MAGIC, PUNCH_MAGIC_SIZE);
+    memcpy(packet + PUNCH_MAGIC_SIZE, offer + 2, PUNCH_NONCE_SIZE);
+
+    /* the server waits PUNCH_WAIT_SEC; allow for the round trip on top */
+    gettimeofday(&deadline, NULL);
+    deadline.tv_sec += PUNCH_WAIT_SEC + 5;
+    while (1) {
+        struct timeval wait = {0, 200000};
+        fd_set         readable;
+
+        /* no stdio buffering to worry about: the server answers only after a punch */
+        if (server)
+            sendto(session->transfer.udp_fd, packet, sizeof(packet), 0, server->ai_addr, server->ai_addrlen);
+        FD_ZERO(&readable);
+        FD_SET(control, &readable);
+        status = select(control + 1, &readable, NULL, NULL, &wait);
+        if (status < 0 && errno != EINTR) {
+            status = warn("Could not wait for the UDP hole punching result");
+            break;
+        }
+        if (status > 0) {
+            if (fread(&result, 1, 1, session->server) < 1) {
+                status = warn("Could not read the UDP hole punching result");
+            } else {
+                fprintf(stderr, result == PUNCH_OPENED ? "UDP hole punch reached the server\n"
+                        : "UDP hole punch did not reach the server; it will send to the SSH client address\n");
+                status = 0;
+            }
+            break;
+        }
+        gettimeofday(&now, NULL);
+        if (!timercmp(&now, &deadline, <)) {
+            status = warn("The server did not answer the UDP hole punch");
+            break;
+        }
+    }
+    if (server)
+        freeaddrinfo(server);
+    return status;
+}
+
+
 int ttp_open_port(ttp_session_t *session)
 {
     struct sockaddr udp_address;
@@ -291,6 +371,11 @@ int ttp_open_port(ttp_session_t *session)
     if ((status < 1) || fflush(session->server)) {
 	close(session->transfer.udp_fd);
 	return warn("Could not send UDP port number");
+    }
+
+    if (session->parameter->punch_host && ttp_punch(session) < 0) {
+        close(session->transfer.udp_fd);
+        return -1;
     }
 
     /* we succeeded */

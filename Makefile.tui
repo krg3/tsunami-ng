@@ -14,3 +14,25 @@ client/tsunami: $(tui_client) $(tui_common) $(tui_headers) client/network_v4.c c
 
 server/tsunamid: $(tui_server) $(tui_common) $(tui_headers)
 	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(tui_server) $(tui_common) $(LDLIBS)
+
+# Register the GUI with the desktop for the current user, so GNOME and other
+# Wayland desktops show its icon (they look up a desktop entry named after the
+# app ID, tsunami-ng-gui, and ignore icons set by the window itself).
+.PHONY: install-desktop uninstall-desktop
+data_home ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)
+desktop_entry = $(data_home)/applications/tsunami-ng-gui.desktop
+desktop_icon = $(data_home)/icons/hicolor/512x512/apps/tsunami-ng.png
+
+install-desktop: icons/tsunami-ng.png
+	install -D -m 644 icons/tsunami-ng.png $(desktop_icon)
+	mkdir -p $(dir $(desktop_entry))
+	printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Tsunami NG' \
+		'Comment=Fast file transfers with the Tsunami UDP protocol' \
+		'Exec="$(CURDIR)/tsunami-ng-gui"' 'Icon=tsunami-ng' 'Terminal=false' \
+		'Categories=Network;FileTransfer;' 'StartupWMClass=tsunami-ng-gui' > $(desktop_entry)
+	-gtk-update-icon-cache -q -t $(data_home)/icons/hicolor
+	-update-desktop-database -q $(dir $(desktop_entry))
+
+uninstall-desktop:
+	rm -f $(desktop_entry) $(desktop_icon)
+	-gtk-update-icon-cache -q -t $(data_home)/icons/hicolor

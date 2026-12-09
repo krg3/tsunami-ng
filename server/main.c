@@ -477,6 +477,7 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
                      #ifndef VSIB_REALTIME
                      { "managed",    0, NULL, 'm' },
                      { "upload-receiver", 1, NULL, 'U' },
+                     { "punch",      0, NULL, 'P' },
                      #endif
                      #ifdef VSIB_REALTIME
                      { "vsibmode",   1, NULL, 'M' },
@@ -516,6 +517,8 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
         case 'm': parameter->managed = 1;
              break;
         case 'U': parameter->upload_receiver = optarg;
+             break;
+        case 'P': parameter->punch = 1;
              break;
         #endif
 
@@ -580,6 +583,8 @@ void process_options(int argc, char *argv[], ttp_parameter_t *parameter)
             inet_pton(AF_INET, parameter->upload_receiver, &address) != 1)
             error("Upload receiver requires managed mode and an IPv4 address");
     }
+    if (parameter->punch && !parameter->managed)
+        error("UDP hole punching requires managed mode");
     if (parameter->managed) {
         const char *secret = getenv("TSUNAMI_NG_PASSPHRASE");
         if (!secret || strlen(secret) < 32)

@@ -14,7 +14,7 @@ function tsucmatlabplot(file, plottitle)
    axis([min(xscale) max(xscale)*1.05 0 axisPeak*1.05]);
 
    % -- Suomeksi
-   % legend('hetkellinen siirtonopeus', 'pakettihäviönopeus', 'kumulatiivinen siirtonopeus', 'Location','SouthEast');
+   % legend('hetkellinen siirtonopeus', 'pakettihÃ¤viÃ¶nopeus', 'kumulatiivinen siirtonopeus', 'Location','SouthEast');
    % xlabel('aika [s]'), ylabel('nopeus [Mbit/s]');
 
    % -- English
