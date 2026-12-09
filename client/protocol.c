@@ -730,6 +730,22 @@ int ttp_update_stats(ttp_session_t *session)
         stats_flags
         );
 
+    /* report progress to a file manager, at most once per PROGRESS_PERIOD */
+    if (session->parameter->progress) {
+        static struct timeval last_progress;
+        static int            reported = 0;
+        u_int64_t             file_size = session->transfer.file_size;
+        u_int64_t             missing   = (u_int64_t) session->transfer.blocks_left * session->parameter->block_size;
+
+        if (!reported || get_usec_since(&last_progress) >= PROGRESS_PERIOD) {
+            gettimeofday(&last_progress, NULL);
+            reported = 1;
+            fprintf(stderr, "%s %llu %llu\n", PROGRESS_MARKER,
+                    (ull_t)(missing < file_size ? file_size - missing : 0), (ull_t) file_size);
+            fflush(stderr);
+        }
+    }
+
     /* give the user a show if they want it */
     if (session->parameter->verbose_yn) {
 

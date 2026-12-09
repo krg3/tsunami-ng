@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import selectors
 import signal
 import socket
 import shlex
@@ -14,10 +15,32 @@ import tempfile
 from threading import Event
 import time
 
-from tsunami_sftp import list_directory
+from tsunami_sftp import list_directory, walk_directory
 
 
-def run_client(args, cancel, *, cwd=None, timeout=None, env=None, input_data=None):
+PROGRESS_MARKER = b"TSUNAMI-NG-PROGRESS "
+
+
+def progress_line(line):
+    """(bytes done, file size) from a client progress line, or None for any other line."""
+    if not line.startswith(PROGRESS_MARKER):
+        return None
+    try:
+        done, total = (int(value) for value in line[len(PROGRESS_MARKER):].split())
+    except ValueError:
+        return None
+    return done, total
+
+
+def without_progress(text):
+    return b"\n".join(line for line in text.split(b"\n") if not line.startswith(PROGRESS_MARKER))
+
+
+def run_client(args, cancel, *, cwd=None, timeout=None, env=None, input_data=None, progress=None):
+    """Run a command and return (stdout, stderr text). If progress is given, it is
+    called with (done, total) for each progress line on stderr as it arrives."""
+    if progress is not None:
+        return stream_client(args, cancel, progress, cwd=cwd, timeout=timeout, env=env)
     if cancel.is_set():
         raise RuntimeError("Cancelled")
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -42,6 +65,44 @@ def run_client(args, cancel, *, cwd=None, timeout=None, env=None, input_data=Non
         return output, diagnostics
 
 
+def stream_client(args, cancel, progress, *, cwd=None, timeout=None, env=None):
+    if cancel.is_set():
+        raise RuntimeError("Cancelled")
+    deadline = None if timeout is None else time.monotonic() + timeout
+    output, errors, partial = bytearray(), bytearray(), b""
+    with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.DEVNULL, env=env) as process, \
+            selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        selector.register(process.stderr, selectors.EVENT_READ)
+        while selector.get_map():
+            if cancel.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                process.kill()
+                process.wait()
+                raise RuntimeError("Cancelled" if cancel.is_set() else "Operation timed out")
+            for key, _ in selector.select(0.2):
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                elif key.fileobj is process.stdout:
+                    output.extend(chunk)
+                else:
+                    *lines, partial = (partial + chunk).split(b"\n")
+                    for line in lines:
+                        update = progress_line(line)
+                        if update is None:
+                            errors.extend(line + b"\n")
+                        else:
+                            progress(*update)
+        errors.extend(without_progress(partial))
+        process.wait()
+    diagnostics = os.fsdecode(bytes(errors)).strip()
+    if process.returncode:
+        raise RuntimeError(diagnostics or os.fsdecode(bytes(output)).strip() or
+                           f"{Path(args[0]).name} exited with status {process.returncode}")
+    return bytes(output), diagnostics
+
+
 def transfer_name(name):
     request = "./" + name
     if not name or "/" in name or name in (".", "..") or "\n" in name or "\r" in name:
@@ -59,9 +120,9 @@ def versioned_name(prefix, binary):
 
 
 def read_output(stream):
-    size = stream.seek(0, os.SEEK_END)
-    stream.seek(max(0, size - 16384))
-    return os.fsdecode(stream.read()).strip()
+    """The last 16 KiB of a command's output, without progress lines."""
+    stream.seek(0)
+    return os.fsdecode(without_progress(stream.read())[-16384:]).strip()
 
 
 class RemoteSession:
@@ -112,6 +173,14 @@ class RemoteSession:
 
     def list(self, directory, cancel):
         return list_directory(self.ssh("sftp", subsystem=True), directory, cancel)
+
+    def walk(self, path, cancel):
+        return walk_directory(self.ssh("sftp", subsystem=True), path, cancel)
+
+    def make_directories(self, path, cancel):
+        """Create a remote directory and any missing parents."""
+        run_client(self.ssh(f"mkdir -p -- {shlex.quote(str(path))}"), cancel, timeout=30)
+        return ""
 
     def make_directory(self, path, directory, cancel):
         return list_directory(self.ssh("sftp", subsystem=True), directory, cancel,
@@ -319,12 +388,14 @@ class RemoteSession:
                     raise RuntimeError(f"{error}\n{diagnostics}") from error
                 raise
 
-    def upload(self, source, destination, size, local_server, cancel):
+    def upload(self, source, destination, size, local_server, cancel, progress=None):
         request = transfer_name(source.name)
         transfer_name(destination.name)
         if source.stat().st_size != size:
             raise OSError("Local file size changed after it was queued")
-        self.provision("tsunami", self.client_binary, cancel)
+        # provision() keeps whatever copy is installed, so name each build by its contents.
+        self.receiver = versioned_name("tsunami", self.client_binary)
+        self.provision(self.receiver, self.client_binary, cancel)
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
         command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}", request]
@@ -340,7 +411,8 @@ class RemoteSession:
                     port = sender.stdout.readline().strip()
                     if not port.isdigit():
                         raise RuntimeError("Local Tsunami sender failed to start")
-                    details = self.forward_upload(int(port), request, destination, size, secret, cancel)
+                    details = self.forward_upload(int(port), request, destination, size, secret, cancel,
+                                                  progress)
                 finally:
                     try:
                         os.killpg(sender.pid, signal.SIGTERM)
@@ -356,7 +428,7 @@ class RemoteSession:
             diagnostics = read_output(errors)
             return "\n".join(filter(None, (udp_target, details, diagnostics)))
 
-    def forward_upload(self, local_port, request, destination, size, secret, cancel):
+    def forward_upload(self, local_port, request, destination, size, secret, cancel, progress=None):
         args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         route = f"127.0.0.1:{{}}:127.0.0.1:{local_port}"
@@ -370,14 +442,16 @@ class RemoteSession:
         try:
             if cancel.is_set():
                 raise RuntimeError("Cancelled")
-            return self.receive_upload(port, request, destination, size, secret, cancel)
+            return self.receive_upload(port, request, destination, size, secret, cancel, progress)
         finally:
             run_client([*args, "cancel", "-R", route.format(port), *target], Event(), timeout=5)
 
-    def receive_upload(self, port, request, destination, size, secret, cancel):
+    def receive_upload(self, port, request, destination, size, secret, cancel, progress=None):
         name = shlex.quote("./" + destination.name)
+        folder = shlex.quote(str(destination.parent))
         script = f"""
-            cd {shlex.quote(str(destination.parent))}
+            mkdir -p -- {folder}
+            cd {folder}
             if [ -e {name} ] || [ -L {name} ]; then
                 echo "Remote destination already exists" >&2
                 exit 1
@@ -402,7 +476,8 @@ class RemoteSession:
             exec 3<&0
             (IFS= read -r unused <&3 || kill -TERM "$$" 2>/dev/null) &
             watcher=$!
-            "$HOME/.tsunami-ng/tsunami" --download-file 127.0.0.1 {port} {shlex.quote(request)} "$stage/download" </dev/null &
+            TSUNAMI_NG_PROGRESS=1 "$HOME/.tsunami-ng/{self.receiver}" \
+                --download-file 127.0.0.1 {port} {shlex.quote(request)} "$stage/download" </dev/null &
             receiver=$!
             wait "$receiver"
             receiver=
@@ -414,9 +489,19 @@ class RemoteSession:
         """
         with tempfile.TemporaryFile() as output:
             with self.remote_process(script, secret, output, "upload") as process:
+                offset = 0
                 while process.poll() is None:
                     if cancel.wait(0.2):
                         raise RuntimeError("Cancelled")
+                    if progress is not None:
+                        # The receiver's progress lines arrive in the output file through SSH.
+                        data = os.pread(output.fileno(), 1 << 20, offset)
+                        complete = data.rfind(b"\n") + 1
+                        offset += complete
+                        for line in data[:complete].split(b"\n"):
+                            update = progress_line(line)
+                            if update is not None:
+                                progress(*update)
                 details = read_output(output)
                 if process.returncode != 0:
                     raise RuntimeError(details or "Remote Tsunami receiver failed")

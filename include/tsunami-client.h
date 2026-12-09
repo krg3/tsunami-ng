@@ -107,6 +107,8 @@ extern const u_char     DEFAULT_BLOCKDUMP;      /* the default to write bitmap d
 #define MAX_RETRANSMISSION_BUFFER  2048         /* maximum number of requests to send at once   */
 #define MAX_BLOCKS_QUEUED          4096         /* maximum number of blocks in ring buffer      */
 #define UPDATE_PERIOD              350000LL     /* length of the update period in microseconds  */
+#define PROGRESS_MARKER            "TSUNAMI-NG-PROGRESS"  /* stderr: marker, bytes received, file size */
+#define PROGRESS_PERIOD            1000000LL    /* at most one progress line per this many usec */
 
 extern const int        MAX_COMMAND_LENGTH;     /* maximum length of a single command           */
 
@@ -191,6 +193,7 @@ typedef struct {
     u_char              blockdump;                /* 1 to write received block bitmap to a file  */
     char                *passphrase;              /* the passphrase to use for authentication    */
     char                *punch_host;              /* punch UDP through NAT to this server host   */
+    int                  progress;                /* print PROGRESS_MARKER lines for file managers */
     char                *ringbuf;                 /* Pointer to ring buffer start                */
 } ttp_parameter_t;    
 

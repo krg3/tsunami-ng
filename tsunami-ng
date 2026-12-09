@@ -334,7 +334,7 @@ class TerminalManager(FileManager):
             jobs.sort(key=lambda job: job.status not in ("Queued", "Receiving", "Sending"))
             for row, job in enumerate(jobs[self.queue_offset:self.queue_offset + rows], top + 1):
                 draw(self.screen, row, 0,
-                     f" {job.direction}  {job.status:<10} {file_size(job.entry.size):>10}  {job.entry.name}",
+                     f" {job.direction}  {job.status:<10} {file_size(job.entry.size):>10}  {job.name}",
                      width)
             if not jobs:
                 draw(self.screen, top + 1, 0, " No transfers yet", width)

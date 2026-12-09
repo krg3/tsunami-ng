@@ -1,4 +1,5 @@
 """Read directories and make simple changes over the SFTP v3 subsystem."""
+from dataclasses import dataclass, field
 import os
 import selectors
 import stat
@@ -158,17 +159,59 @@ class DirectoryReader:
         return os.fsdecode(canonical), entries
 
 
+@dataclass
+class Tree:
+    """What a directory holds, for copying it file by file. Paths are relative to the directory."""
+    files: list = field(default_factory=list)          # (relative path, size)
+    empty_folders: list = field(default_factory=list)  # folders with nothing to copy inside
+    skipped: list = field(default_factory=list)        # links, devices and the like
+
+
 def list_directory(command, path, cancel, change=None):
     """List path, after applying change (a callable taking the reader) if given."""
+    def action(reader):
+        if change is not None:
+            change(reader)
+        return reader.list(path)
+    return run_sftp(command, cancel, action)
+
+
+def walk_directory(command, path, cancel):
+    """Return a Tree of everything under path. Symbolic links are skipped, never followed."""
+    def action(reader):
+        tree = Tree()
+
+        def visit(relative):
+            full = f"{path}/{relative}" if relative else path
+            holds = False
+            for name, mode, size in sorted(reader.read_directory(os.fsencode(full))):
+                child = f"{relative}/{os.fsdecode(name)}" if relative else os.fsdecode(name)
+                if stat.S_ISDIR(mode):
+                    if not visit(child):
+                        tree.empty_folders.append(child)
+                    holds = True
+                elif stat.S_ISREG(mode):
+                    tree.files.append((child, size))
+                    holds = True
+                else:
+                    tree.skipped.append(child)
+            return holds
+
+        if not visit(""):
+            tree.empty_folders.append("")
+        return tree
+    return run_sftp(command, cancel, action)
+
+
+def run_sftp(command, cancel, action):
+    """Start an SFTP session, run action(reader) and return its result."""
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors)
         try:
             reader = DirectoryReader(process, cancel)
             reader.start()
-            if change is not None:
-                change(reader)
-            return reader.list(path)
+            return action(reader)
         except (OSError, RuntimeError, ValueError) as error:
             diagnostics = os.fsdecode(os.pread(errors.fileno(), 4096, 0)).strip()
             if diagnostics:

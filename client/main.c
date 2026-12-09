@@ -118,6 +118,8 @@ static int run_file_manager_command(int argc, const char *argv[],
     /* The server must be started with --punch whenever this is set. */
     if (!listing && !probe && getenv("TSUNAMI_NG_PUNCH_HOST") && *getenv("TSUNAMI_NG_PUNCH_HOST"))
         parameter->punch_host = getenv("TSUNAMI_NG_PUNCH_HOST");
+    /* File managers set this to read transfer progress from stderr. */
+    parameter->progress = !listing && !probe && getenv("TSUNAMI_NG_PROGRESS") && *getenv("TSUNAMI_NG_PROGRESS");
     session = command_connect(&connect, parameter);
     if (!session)
         return EXIT_FAILURE;

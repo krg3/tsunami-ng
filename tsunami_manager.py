@@ -4,7 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from configparser import ConfigParser
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path, PurePosixPath
@@ -14,8 +14,11 @@ import stat
 import subprocess
 import tempfile
 from threading import Event
+import time
 
+from dataclasses import replace
 from tsunami_profiles import Connection, ServerProfiles, parse_port
+from tsunami_sftp import Tree
 from tsunami_ssh import RemoteSession, run_client, transfer_name
 
 
@@ -69,6 +72,8 @@ class FileEntry:
     directory: bool = False
 
 
+GUI_THEMES = ("system", "light", "dark")
+
 # Transfer priorities from lowest to highest; a Transfer stores an index into this.
 PRIORITIES = ("Lowest", "Low", "Normal", "High", "Highest")
 NORMAL_PRIORITY = PRIORITIES.index("Normal")
@@ -82,6 +87,47 @@ class Transfer:
     remote: str
     status: str = "Queued"
     priority: int = NORMAL_PRIORITY
+    label: str = ""     # path shown for files queued as part of a folder, e.g. photos/2024/a.jpg
+    done: int = 0       # bytes transferred so far, as the Tsunami receiver reports
+    started: float = 0.0
+    average: object = None  # bytes per second over the whole transfer, once it is done
+    samples: deque = field(default_factory=lambda: deque(maxlen=64), repr=False)
+
+    RATE_WINDOW = 5.0   # seconds of samples the rate is averaged over
+
+    @property
+    def name(self):
+        return self.label or self.entry.name
+
+    def begin(self):
+        self.done, self.started = 0, time.monotonic()
+        self.samples.clear()
+        self.samples.append((self.started, 0))
+
+    def record(self, done, _total=None):
+        """Called from the transfer thread with the receiver's progress."""
+        now = time.monotonic()
+        self.done = min(done, self.entry.size)
+        self.samples.append((now, self.done))
+        while len(self.samples) > 2 and now - self.samples[0][0] > self.RATE_WINDOW:
+            self.samples.popleft()
+
+    @property
+    def rate(self):
+        """Bytes per second over the last few seconds, or None before there is enough to tell."""
+        if len(self.samples) < 2:
+            return None
+        (first_time, first_done), (last_time, last_done) = self.samples[0], self.samples[-1]
+        return (last_done - first_done) / (last_time - first_time) if last_time > first_time else None
+
+    @property
+    def eta(self):
+        rate = self.rate
+        return (self.entry.size - self.done) / rate if rate else None
+
+    @property
+    def percent(self):
+        return 100.0 * self.done / self.entry.size if self.entry.size else 100.0
 
     @property
     def priority_name(self):
@@ -121,6 +167,61 @@ def check_new_name(name):
     return name
 
 
+@dataclass
+class Expansion:
+    """A folder being walked so its files can be queued one by one."""
+    task: object
+    direction: str
+    name: str
+    local: Path
+    remote: PurePosixPath
+
+
+def walk_local(root, cancel):
+    """Return a Tree of everything under a local directory. Symbolic links are skipped."""
+    tree = Tree()
+
+    def visit(directory, relative):
+        if cancel.is_set():
+            raise RuntimeError("Cancelled")
+        holds = False
+        with os.scandir(directory) as contents:
+            items = sorted(contents, key=lambda item: item.name)
+        for item in items:
+            child = f"{relative}/{item.name}" if relative else item.name
+            try:
+                if item.is_dir(follow_symlinks=False):
+                    if not visit(item.path, child):
+                        tree.empty_folders.append(child)
+                    holds = True
+                elif item.is_file(follow_symlinks=False):
+                    tree.files.append((child, item.stat(follow_symlinks=False).st_size))
+                    holds = True
+                else:
+                    tree.skipped.append(child)
+            except PermissionError:
+                tree.skipped.append(child)
+        return holds
+
+    if not visit(root, ""):
+        tree.empty_folders.append("")
+    return tree
+
+
+def duration(seconds):
+    """A short duration like 42s, 3:07 or 1:02:09."""
+    seconds = max(0, int(round(seconds)))
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02}:{seconds:02}"
+    return f"{minutes}:{seconds:02}" if minutes else f"{seconds}s"
+
+
+def transfer_rate(bytes_per_second):
+    return f"{file_size(bytes_per_second)}/s" if bytes_per_second is not None else ""
+
+
 def file_size(size):
     unit = "B"
     value = size
@@ -151,7 +252,7 @@ def read_shared_files(client, host, port, cancel, secret="", timeout=15):
     return sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
 
 
-def download_file(client, job, session, host, port, cancel):
+def download_file(client, job, session, host, port, cancel, progress=None):
     def probe(address, tcp_port, secret):
         # The probe makes several round trips through SSH forwarding, so allow for slow links.
         # Cancel still stops it at once.
@@ -160,18 +261,20 @@ def download_file(client, job, session, host, port, cancel):
 
     if os.path.lexists(job.local):
         raise FileExistsError(f"Destination already exists: {job.local}")
+    # Files queued as part of a folder go into subfolders that may not exist yet.
+    job.local.parent.mkdir(parents=True, exist_ok=True)
     sender = (session.sender(PurePosixPath(job.remote), cancel, probe) if session
               else nullcontext((host, port, job.remote, "")))
     with tempfile.TemporaryDirectory(prefix=".tsunami-ng-", dir=job.local.parent) as staging:
         with sender as (address, tcp_port, request, secret):
-            env = client_environment(secret)
+            env = {**(client_environment(secret) or os.environ), "TSUNAMI_NG_PROGRESS": "1"}
             if session:
                 # The remote server runs with --punch; the client must punch to match.
-                env = {**(env or os.environ), "TSUNAMI_NG_PUNCH_HOST": session.host}
+                env["TSUNAMI_NG_PUNCH_HOST"] = session.host
             try:
                 output, diagnostics = run_client(
                     [client, "--download-file", address, str(tcp_port), request, "download"],
-                    cancel, cwd=staging, env=env,
+                    cancel, cwd=staging, env=env, progress=progress,
                 )
             except RuntimeError as error:
                 if session and "No Tsunami UDP packets received" in str(error):
@@ -202,6 +305,7 @@ class FileManager:
         self.remote_directory = "."
         self.remote_entries = []
         self.refresh_needed = False
+        self.current_site = None    # name of the saved site in use, if any
         self.config_path = config_dir / "tsunami-ng.conf"
         self.profiles = ServerProfiles(config_dir)
         self.log_path = config_dir / "tsunami-ng.log"
@@ -215,6 +319,8 @@ class FileManager:
         self.browse_action = None
         self.transfer_task = None
         self.active_transfer = None
+        self.expansions = []
+        self.expand_cancel = Event()
         self.queue_running = True
         self.host = ""
         self.username = ""
@@ -224,7 +330,8 @@ class FileManager:
         self.show_hidden = False
         self.show_folders = True
         self.remote_status = "Disconnected"
-        self.theme = "classic"
+        self.theme = "classic"          # terminal palette, used by the terminal file manager
+        self.gui_theme = "system"       # light or dark, used by the desktop file manager
         self.config_dirty = not self.config_path.exists()
         try:
             self.messages.extend(read_history(self.log_path, self.messages.maxlen))
@@ -254,6 +361,11 @@ class FileManager:
                 self.theme = theme
             else:
                 self.log(f"Unknown theme {theme!r}. Using Classic.")
+            gui_theme = config.get("appearance", "gui_theme", fallback="system").strip().lower()
+            if gui_theme in GUI_THEMES:
+                self.gui_theme = gui_theme
+            else:
+                self.log(f"Unknown GUI theme {gui_theme!r}. Following the system.")
             directory = Path(config.get("panes", "local_directory", fallback=str(Path.cwd())))
             if directory.is_dir():
                 self.local_dir = directory.resolve()
@@ -271,7 +383,7 @@ class FileManager:
                                 "remote_directory": self.remote_directory}
         config["panes"] = {"local_directory": str(self.local_dir), "show_hidden": str(self.show_hidden),
                            "show_folders": str(self.show_folders)}
-        config["appearance"] = {"theme": self.theme}
+        config["appearance"] = {"theme": self.theme, "gui_theme": self.gui_theme}
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", errors="surrogateescape",
@@ -343,7 +455,7 @@ class FileManager:
 
     @property
     def busy(self):
-        return (self.browse_task is not None or self.transfer_task is not None
+        return (self.browse_task is not None or self.transfer_task is not None or bool(self.expansions)
                 or any(job.status == "Queued" for job in self.queue))
 
     def start(self):
@@ -356,12 +468,13 @@ class FileManager:
     def close(self):
         self.cancel.set()
         self.browse_cancel.set()
+        self.expand_cancel.set()
         self.worker.shutdown(wait=True)
         self.browser.shutdown(wait=True)
         for job in self.queue:
             if job.status == "Queued":
                 job.status = "Cancelled"
-                self.log(f"Cancelled queued file {job.entry.name}")
+                self.log(f"Cancelled queued file {job.name}")
         self.poll_tasks(start_next=False)
         self.stop_remote()
         self.save_config()
@@ -380,10 +493,20 @@ class FileManager:
             return
         self.connect_server(connection)
 
-    def connect_server(self, connection):
+    def find_site(self, connection, preferred=None):
+        """The name of a saved site for this server, preferring the one named."""
+        try:
+            sites = self.profiles.load_tree().sites
+        except (OSError, ValueError):
+            return None
+        matches = [site.name for site in sites if site.connection.same_server(connection)]
+        return preferred if preferred in matches else next(iter(matches), None)
+
+    def connect_server(self, connection, site=None):
         if self.busy:
             self.log("Wait for transfers and browsing to finish before changing the connection")
-            return
+            return False
+        self.current_site = None if self.direct else self.find_site(connection, site)
         self.stop_remote()
         self.host, self.port = connection.host, connection.tsunami_port
         if not self.direct:
@@ -395,6 +518,31 @@ class FileManager:
         self.config_dirty = True
         self.save_config()
         self.begin_connection()
+        return True
+
+    def open_bookmark(self, site, bookmark):
+        """Open a bookmark's directories, connecting to its site first if needed."""
+        connected = (self.managed is not None and not self.starting and self.current_site == site.name
+                     and site.connection.same_server(Connection(self.host, self.username, self.ssh_port,
+                                                                self.port)))
+        if bookmark.remote_directory:
+            if connected:
+                if self.browse_task:
+                    self.log("Wait for the remote listing to finish")
+                    return False
+                self.list_remote(bookmark.remote_directory)
+            elif not self.connect_server(replace(site.connection, remote_directory=bookmark.remote_directory),
+                                         site.name):
+                return False
+        elif not connected and not self.connect_server(site.connection, site.name):
+            return False
+        if bookmark.local_directory:
+            try:
+                self.scan_local(Path(bookmark.local_directory).expanduser().resolve())
+            except (OSError, RuntimeError) as error:
+                self.log(f"Could not open {bookmark.local_directory}: {error}")
+        self.log(f"Opened bookmark {bookmark.name} on {site.name}")
+        return True
 
     def begin_connection(self):
         if self.direct:
@@ -433,6 +581,11 @@ class FileManager:
         self.scan_local(self.local_dir)
         self.list_remote()
 
+    def set_gui_theme(self, theme):
+        if theme in GUI_THEMES and theme != self.gui_theme:
+            self.gui_theme = theme
+            self.config_dirty = True
+
     def toggle_hidden(self):
         self.show_hidden = not self.show_hidden
         self.config_dirty = True
@@ -440,9 +593,17 @@ class FileManager:
         if self.managed and not self.starting:
             self.show_remote_entries()
 
-    def cancel_operation(self):
+    def cancel_operation(self, stop_queue=False):
+        """Cancel what is running. With stop_queue, also stop the queue so the next file waits;
+        only for front ends that can start the queue again."""
         if self.transfer_task:
             self.cancel.set()
+            if stop_queue and self.queue_running:
+                self.queue_running = False
+                self.log(f"Cancelling {self.active_transfer.name}; the queue is stopped. "
+                         "Start the queue to continue, or retry the file from its menu.")
+        elif self.expansions:
+            self.expand_cancel.set()
         elif self.browse_task:
             self.browse_cancel.set()
 
@@ -653,23 +814,40 @@ class FileManager:
             self.browse_action = None
             self.starting = False
 
+    def shows_new_remote_entry(self, path):
+        """Whether an upload to path adds something to the remote listing on screen."""
+        try:
+            parts = PurePosixPath(path).relative_to(self.remote_directory).parts
+        except ValueError:
+            return False
+        return len(parts) == 1 or parts[0] not in {entry.name for entry in self.remote_entries}
+
     def poll_tasks(self, start_next=True):
         self.finish_browse()
+        self.finish_expansions()
         if self.transfer_task and self.transfer_task.done():
             job = self.active_transfer
             try:
                 details = self.transfer_task.result()
                 job.status = "Done"
-                verb = "Downloaded" if job.direction == "Get" else "Uploaded"
-                self.log(f"{verb} {job.entry.name} to {job.destination}", details)
+                if job.entry.directory:
+                    self.log(f"Created folder {job.destination}")
+                else:
+                    verb = "Downloaded" if job.direction == "Get" else "Uploaded"
+                    job.record(job.entry.size)
+                    elapsed = time.monotonic() - job.started
+                    job.average = job.entry.size / elapsed if elapsed > 0 else None
+                    speed = f", {transfer_rate(job.average)} average" if job.average else ""
+                    self.log(f"{verb} {job.name} to {job.destination} "
+                             f"({file_size(job.entry.size)} in {duration(elapsed)}{speed})", details)
                 if job.direction == "Get":
                     self.scan_local(self.local_dir)
-                elif str(PurePosixPath(job.remote).parent) == self.remote_directory:
+                elif self.shows_new_remote_entry(job.remote):
                     self.refresh_needed = True
             except (OSError, ValueError, RuntimeError) as error:
                 job.status = "Cancelled" if self.cancel.is_set() else "Failed"
                 summary = str(error).splitlines()[0] if str(error) else "Unknown error"
-                self.log(f"{job.status} {job.direction} {job.entry.name}: {summary}", str(error))
+                self.log(f"{job.status} {job.direction} {job.name}: {summary}", str(error))
             self.transfer_task = self.active_transfer = None
 
         if not start_next:
@@ -680,19 +858,34 @@ class FileManager:
         if self.transfer_task or not self.queue_running:
             return
         job = self.next_job()
+        while job is not None and job.entry.directory and job.direction == "Get":
+            # Creating a local folder is instant, so do it here and move on.
+            try:
+                job.local.mkdir(parents=True, exist_ok=True)
+                job.status = "Done"
+                self.log(f"Created folder {job.local}")
+            except OSError as error:
+                job.status = "Failed"
+                self.log(f"Could not create folder {job.local}: {error.strerror or error}")
+            self.scan_local(self.local_dir)
+            job = self.next_job()
         if job is None:
             return
         job.status = "Receiving" if job.direction == "Get" else "Sending"
         self.cancel.clear()
         self.active_transfer = job
-        self.log(f"{job.direction} {job.entry.name} → {job.destination}")
+        if job.entry.directory:
+            self.transfer_task = self.worker.submit(self.managed.make_directories, job.remote, self.cancel)
+            return
+        self.log(f"{job.direction} {job.name} → {job.destination}")
+        job.begin()
         if job.direction == "Get":
             self.transfer_task = self.worker.submit(
-                download_file, self.client, job, self.managed, self.host, self.port, self.cancel)
+                download_file, self.client, job, self.managed, self.host, self.port, self.cancel, job.record)
         else:
             self.transfer_task = self.worker.submit(
                 self.managed.upload, job.local, PurePosixPath(job.remote),
-                job.entry.size, self.local_server, self.cancel)
+                job.entry.size, self.local_server, self.cancel, job.record)
 
     def next_job(self):
         """The queued job with the highest priority; the earliest queued among equals."""
@@ -706,8 +899,38 @@ class FileManager:
         for job in changed:
             job.priority = priority
         if changed:
-            names = changed[0].entry.name if len(changed) == 1 else f"{len(changed)} files"
+            names = changed[0].name if len(changed) == 1 else f"{len(changed)} files"
             self.log(f"Priority of {names} set to {PRIORITIES[priority]}")
+
+    def retry(self, jobs):
+        """Queue failed or cancelled jobs again."""
+        again = [job for job in jobs if job.status in ("Failed", "Cancelled")]
+        for job in again:
+            if any(other is not job and other.direction == job.direction and other.destination == job.destination
+                   and other.status in ("Queued", "Receiving", "Sending") for other in self.queue):
+                continue
+            job.status = "Queued"
+            job.done = 0
+        if again:
+            self.log(f"Queued {again[0].name if len(again) == 1 else f'{len(again)} files'} again")
+
+    def remove_jobs(self, jobs):
+        """Remove jobs from the queue; a transfer in progress is left alone."""
+        removable = {id(job) for job in jobs if job is not self.active_transfer}
+        before = len(self.queue)
+        self.queue[:] = [job for job in self.queue if id(job) not in removable]
+        if before - len(self.queue):
+            self.log(f"Removed {before - len(self.queue)} item{'s' * (before - len(self.queue) != 1)} from the queue")
+
+    def clear_finished(self):
+        self.remove_jobs([job for job in self.queue if job.status in ("Done", "Failed", "Cancelled")])
+
+    @property
+    def queue_state(self):
+        """running, stopping (stopped but finishing the current transfer) or stopped."""
+        if self.queue_running:
+            return "running"
+        return "stopping" if self.transfer_task else "stopped"
 
     def set_queue_running(self, running):
         if running == self.queue_running:
@@ -721,8 +944,11 @@ class FileManager:
             self.log("Transfer queue stopped")
 
     def enqueue(self, from_remote, entry):
-        if entry is None or entry.directory:
-            self.log("Select a file to transfer")
+        if entry is None or entry.name == "..":
+            self.log("Select a file or folder to transfer")
+            return
+        if entry.directory:
+            self.enqueue_folder(from_remote, entry)
             return
         if from_remote:
             if not self.direct and (not self.managed or self.starting):
@@ -750,20 +976,87 @@ class FileManager:
                 return
             remote = str(PurePosixPath(self.remote_directory) / entry.name)
             direction = "Put"
-        if self.managed:
-            try:
-                transfer_name(entry.name)
-            except ValueError as error:
-                self.log(str(error))
-                return
-        job = Transfer(direction, entry, local, remote)
+        try:
+            if self.add_job(Transfer(direction, entry, local, remote)):
+                self.log(f"Queued {direction} {entry.name}")
+        except ValueError as error:
+            self.log(str(error))
+
+    def add_job(self, job):
+        """Queue a job; False if its destination is already queued. ValueError if it cannot be sent."""
+        if self.managed and not job.entry.directory:
+            transfer_name(job.entry.name)
         active = ("Queued", "Receiving", "Sending")
-        if any(item.direction == direction and item.destination == job.destination and
+        if any(item.direction == job.direction and item.destination == job.destination and
                item.status in active for item in self.queue):
-            self.log(f"Destination already queued: {job.destination}")
-            return
+            if not job.label:
+                self.log(f"Destination already queued: {job.destination}")
+            return False
         self.queue.append(job)
-        self.log(f"Queued {direction} {entry.name}")
+        return True
+
+    def enqueue_folder(self, from_remote, entry):
+        if not self.managed or self.starting:
+            self.log("Shared-file servers have no folders to download" if self.direct and from_remote
+                     else "Connect over SSH before queuing a folder")
+            return
+        local = self.local_dir / entry.name
+        remote = PurePosixPath(self.remote_directory) / entry.name
+        if not self.expansions:
+            self.expand_cancel.clear()
+        if from_remote:
+            task = self.browser.submit(self.managed.walk, str(remote), self.expand_cancel)
+        else:
+            task = self.browser.submit(walk_local, local, self.expand_cancel)
+        self.expansions.append(Expansion(task, "Get" if from_remote else "Put", entry.name, local, remote))
+        self.log(f"Listing {remote if from_remote else local} to queue its files")
+
+    def finish_expansions(self):
+        for expansion in [item for item in self.expansions if item.task.done()]:
+            self.expansions.remove(expansion)
+            try:
+                tree = expansion.task.result()
+            except (OSError, ValueError, RuntimeError) as error:
+                self.log(f"Could not list {expansion.name}: {error}")
+                continue
+            self.queue_tree(expansion, tree)
+
+    def queue_tree(self, expansion, tree):
+        """Queue every file in a walked folder, plus jobs that create its empty folders."""
+        download = expansion.direction == "Get"
+        queued = folders = existing = duplicates = 0
+        unsendable = []
+        items = [(relative, FileEntry(relative.rsplit("/", 1)[-1], size)) for relative, size in tree.files]
+        items += [(relative, FileEntry(relative.rsplit("/", 1)[-1] or expansion.name, 0, True))
+                  for relative in tree.empty_folders]
+        for relative, entry in items:
+            local = expansion.local / relative if relative else expansion.local
+            remote = expansion.remote / relative if relative else expansion.remote
+            label = f"{expansion.name}/{relative}" if relative else expansion.name
+            if download and os.path.lexists(local):
+                existing += 1
+                continue
+            try:
+                added = self.add_job(Transfer(expansion.direction, entry, local, str(remote), label=label))
+            except ValueError:
+                unsendable.append(label)
+                continue
+            if not added:
+                duplicates += 1
+            elif entry.directory:
+                folders += 1
+            else:
+                queued += 1
+        notes = [f"{folders} empty folder{'s' * (folders != 1)} to create" if folders else "",
+                 f"{existing} already in {expansion.local}, skipped" if existing else "",
+                 f"{duplicates} already queued" if duplicates else "",
+                 f"{len(tree.skipped)} links or special files skipped" if tree.skipped else "",
+                 f"{len(unsendable)} with names Tsunami cannot send skipped" if unsendable else ""]
+        verb = "download" if download else "upload"
+        summary = f"Queued {queued} file{'s' * (queued != 1)} from {expansion.name} to {verb}"
+        details = "\n".join([*(f"Skipped link or special file: {path}" for path in tree.skipped),
+                              *(f"Skipped (name not supported by Tsunami): {path}" for path in unsendable)])
+        self.log(summary + "".join(f"; {note}" for note in notes if note), details)
 
 def handle_termination(signum, frame):
     raise KeyboardInterrupt
