@@ -1,0 +1,26 @@
+[package]
+name = "tsunami-ng-engine"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.75"
+license = "GPL-3.0-or-later"
+description = "Encrypted UDP file transfer engine for tsunami-ng"
+publish = false
+
+[dependencies]
+ring = "0.17"
+libc = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
+
+[[bin]]
+name = "tsunami"
+path = "src/bin/tsunami.rs"
+
+[[bin]]
+name = "tsunamid"
+path = "src/bin/tsunamid.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

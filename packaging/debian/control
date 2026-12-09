@@ -2,7 +2,7 @@ Source: tsunami-ng
 Section: net
 Priority: optional
 Maintainer: krg3 <krg3@users.noreply.github.com>
-Build-Depends: debhelper-compat (= 13), dh-python, python3, libc6-dev
+Build-Depends: debhelper-compat (= 13), dh-python, python3, libc6-dev, cargo, rustc (>= 1.75)
 Standards-Version: 4.6.2
 Homepage: https://github.com/krg3/tsunami-ng
 Rules-Requires-Root: no
@@ -12,12 +12,13 @@ Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, ${python3:Depends}, python3 (>= 3.9), openssh-client, tar
 Recommends: python3-gi, gir1.2-gtk-3.0, zstd
 Suggests: python3-pyqt6 | python3-pyside6.qtwidgets, lz4
-Description: fast file transfers over UDP with the Tsunami protocol
+Description: fast file transfers over encrypted UDP
  Tsunami NG is a two-pane file manager for moving large files quickly
- between machines. It logs in over SSH, installs the Tsunami sender or
- receiver on the server when needed, and sends file data over UDP with
- the Tsunami protocol, which keeps long, fast or lossy links busy where
- TCP slows down. Small files go many at a time through the SSH session.
+ between machines. It logs in over SSH, installs its sender or receiver
+ on the server when needed, and sends file data over encrypted UDP at
+ the speed the path allows, which keeps long, fast or lossy links busy
+ where TCP slows down. Small files go many at a time through the SSH
+ session.
  .
  It offers a desktop interface (GTK, or Qt on KDE Plasma and similar
  desktops) and a terminal interface, a transfer queue with priorities,

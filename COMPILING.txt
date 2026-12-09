@@ -1,95 +1,84 @@
 
-Get the code 
-============
+Tsunami NG
+==========
 
-If you have not yet downloaded the source code, you can do so with
-an anonymous CVS checkout:
+ Tsunami NG moves large files quickly between machines: a two-pane file
+ manager (desktop or terminal) that logs in over SSH and sends file data
+ over UDP at the speed the path allows, where TCP slows down on long,
+ fast or lossy links.
 
-   cvs -z3 -d:pserver:anonymous@tsunami-udp.cvs.sf.net:/cvsroot/tsunami-udp co -P tsunami-udp
 
-Later you can use the usual
+Building
+========
 
-   cvs update
+ The transfer programs, tsunami (receiver) and tsunamid (sender), are
+ written in Rust, in engine/. Building them needs cargo and rustc 1.75
+ or newer, and a C compiler for the ring cryptography library:
 
-command to get and merge updates from the CVS into your local copy 
-of the code.
+   make -f Makefile.tui            # builds bin/tsunami and bin/tsunamid
+   make -f Makefile.tui remote     # static copies for servers, in remote/
+   make -f Makefile.tui test       # the engine's tests
 
-   
-Compiling
-=========   
+ The first build downloads the Rust crates it uses (ring, libc and
+ socket2) unless they are already in cargo's cache. The static copies in
+ remote/ are the ones uploaded to servers; they need the static C
+ library (libc6-dev on Debian, glibc-static on Fedora and EL).
 
- If you want to build Tsunami for a big endian i.e. non-Intel platform,
- first edit ./common/Makefile.am and see instructions there.
 
- For compiling tsunami, simply use:
+The transfer protocol
+=====================
 
-   $ make
+ The engine speaks its own protocol, version 2 of tsunami-ng's; it does
+ not talk to the original Tsunami programs. A session works like this:
 
- From the configure output errors find all those missing packages that you 
- had never even heard of and install them, then try a ./configure again.
+ - Handshake over TCP. Each side sends an ephemeral X25519 key; keys come
+   from HKDF-SHA256 over the shared secret and a hash of the passphrase,
+   so they are new for every session. The client proves it knows the
+   passphrase with an HMAC first, and the server answers with its own
+   proof only if that checks out, so neither a wrong client nor an
+   eavesdropper gets anything to guess the passphrase from offline.
+ - Everything after that is encrypted and authenticated with AES-256-GCM:
+   control messages over TCP, and every UDP data packet. Forged, altered
+   or replayed control messages end the session; forged data packets are
+   dropped. Nonces come from a per-session packet counter, so a block sent
+   again is encrypted afresh.
+ - The sender sends 1400-byte blocks (1440-byte packets, which fit 1500-
+   byte paths, PPPoE and most tunnels included) at a paced rate, using
+   UDP segmentation offload where the kernel has it (44 packets per call)
+   and sendmmsg otherwise. The receiver takes them with recvmmsg, writes
+   runs of consecutive blocks from a separate thread, and every 20 ms
+   reports over TCP what arrived and which blocks to send again.
+ - The rate starts at 500 Mbit/s and grows quickly until loss appears.
+   Loss that stays at the same level whatever the rate (a lossy link) is
+   tolerated, up to 30%; loss above that level means the path is full,
+   and the rate drops to just under what got through. On a full link the
+   rate settles within a few percent of its capacity with about 2% of
+   blocks sent twice.
 
- If there are ./configure complaints about Makefile.in or similar, try:
+ In managed mode (the file managers' own sessions) tsunamid listens on
+ loopback only, reached through SSH forwarding, and needs a passphrase of
+ at least 32 characters; the file managers make a random one per session.
 
-   $ ./recompile.sh
+ For speeds above a few hundred megabits per second, let the receiver
+ ask for a large UDP buffer, for example:
 
- That should build the entire tsunami, including everything in
- the subdirectories (in /server, /client, etc).
+   sudo sysctl -w net.core.rmem_max=67108864
 
- An optional 
+ Without it the kernel caps the buffer at about 200 KiB, which may drop
+ packets during bursts; the transfer still completes, a little slower.
 
-   $ sudo make install
+ For testing, the receiver reads TSUNAMI_NG_TEST_DROP (packets to drop
+ in a million) and TSUNAMI_NG_TEST_LINK (megabits per second of a
+ simulated link with a router queue), and the sender prints its rate
+ decisions when TSUNAMI_NG_DEBUG is set. TSUNAMI_NG_MAX_RATE, in megabits
+ per second, caps the rate of a transfer the receiver starts.
 
- will install the tsunami binaries onto the system. 
- The binaries that will be installed are:
-
-   App              Name        From
-   Tsunami server   tsunamid    ./server/tsunamid 
-   Tsunami client   tsunami     ./client/tsunami
-   Realtime server  rttsunamid  ./rtserver/rttsunamid
-   Realtime client  rttsunami   ./rtclient/rttsunami
-
- The binaries will be placed into /usr/local/bin or similar.
-
- Contents of individual subdirectories can be recompiled with
- for example
-
-   $ cd client
-   $ make clean
-   $ make
-
- (Note that you first have to compile the entire 
- source tree via './configure' and 'make'. Only after that you
- can recompile individual subdirectories without problems)
- 
- 
- Special compile settings
- ========================
-
- For real-time server:
- 
-  ./rtserver/io.c 
-  
-    //#define MODE_34TH   
-    
-       uncomment to enable 3/4th rate transmission,
-       discards upper 4 channels (2 BBCs)
-                          
- For normal client:
-  
-  ./client/protocol.c
-  
-    #define RETX_REQBLOCK_SORTING
-    
-       define to use linear sorting of blocks in the retransmit 
-       request, fast, discards duplicates, may improve disk I/O 
-       since more contiguous access on server side
-       
 
 Desktop and terminal file managers
 ==================================
 
- On a clean checkout, build the standard client and server with a C
- compiler and make. Both interfaces require Python 3.8 or newer. The
+ On a clean checkout, build the transfer programs as above. Both
+ interfaces require Python 3.8 or newer. The
  desktop interface comes in two versions: GTK 3, which needs PyGObject
  (`python3-gi` and `gir1.2-gtk-3.0` on Debian), and Qt 6, which needs
  PySide6 or PyQt6 (`python3-pyside6.qtwidgets` or `python3-pyqt6`).
@@ -135,7 +124,8 @@ Desktop and terminal file managers
  sent again.
 
  If you built the client outside the checkout, supply its path with
- the --client option. Both launchers accept the same command-line options.
+ the --client option; programs named tsunami on the PATH are not used,
+ since they may be the original Tsunami. Both launchers accept the same command-line options.
 
  In the desktop interface, use the connection bar to enter a host or SSH
  alias, an SSH username, and a starting remote directory. Use Saved
@@ -181,7 +171,8 @@ Desktop and terminal file managers
  when first needed. Downloads need tsunamid on the remote host and
  uploads need tsunami there. For a different remote architecture or
  runtime use --server-binary /path/to/tsunamid and
- --remote-client-binary /path/to/tsunami. Use current builds for both.
+ --remote-client-binary /path/to/tsunami. Both ends must be the same
+ version: a mismatch is reported when the transfer connects.
  A download starts a remote sender for the selected file and stops it
  when the transfer ends. Quitting or changing servers closes the
  managed SSH session. Installed binaries remain available for reuse.
@@ -189,20 +180,32 @@ Desktop and terminal file managers
  Managed transfers use SSH forwarding for TCP control and direct IPv4
  UDP for file data. The SSH server must permit local forwards for
  downloads and remote forwards for uploads. The selected remote TCP
- port is bound to loopback during downloads. The current sender is
- cached as ~/.tsunami-ng/tsunamid-ssh.
+ port is bound to loopback during downloads. Each build is installed on
+ the server under a name with a hash of its contents, so a new version
+ is uploaded once and older ones stay until removed.
 
- The receiving machine needs to accept UDP on port 46224 (or the next
- free port Tsunami selects). For downloads the remote sender targets the
- SSH client's IPv4 address as seen by the server. For uploads the
- configured SSH HostName must resolve to an IPv4 address reachable by UDP.
+ The receiving machine needs to accept UDP on port 46224, or one of the
+ 15 ports after it when transfers run at the same time. Downloads first
+ try a UDP hole punch, so a receiver behind NAT usually works without
+ opening a port; otherwise the remote sender targets the SSH client's
+ IPv4 address as seen by the server. For uploads the configured SSH
+ HostName must resolve to an IPv4 address reachable by UDP.
 
- For an already-running Tsunami server, launch either interface with --direct
- for download-only access with Tsunami's shared-file listing. For a
- custom shared secret in direct mode, set TSUNAMI_NG_PASSPHRASE in
- the file manager's environment.
+ To share files without SSH, run tsunamid on the server with the files
+ to share and a passphrase:
 
- F4 cycles through Classic, Solarized Dark, and Dracula. F6 refreshes
+   TSUNAMI_NG_PASSPHRASE='a long passphrase' tsunamid --port=46224 FILE...
+
+ and launch either interface with --direct for download-only access,
+ with the same passphrase in TSUNAMI_NG_PASSPHRASE. Without a
+ passphrase anyone who can reach the port can download the files, though
+ they still travel encrypted. tsunamid --help lists its options.
+
+ F4 opens Preferences: choose a theme (Classic, Catppuccin Mocha,
+ Gruvbox Dark, Tokyo Night, Dracula, Nord or Solarized Dark; moving over
+ one previews it) and turn checks, compression and hidden files on or
+ off. The themes use the terminal's 256-colour palette, so they look
+ closest in terminals with 256 colours or more. F6 refreshes
  the panes, F7 opens the transfer log with diagnostics, F8 cancels the
  current operation, and F10 or q quits. Press . to toggle hidden
  entries. The theme is saved under [appearance] in
@@ -234,5 +237,6 @@ PACKAGES
  tsunami-ng-gui in /usr/bin, a desktop entry and an icon. They include
  statically linked copies of tsunami and tsunamid (make -f Makefile.tui
  remote), which are the ones uploaded to servers, so they run on servers
- with an older Linux than the one the package was built on.
+ with an older Linux than the one the package was built on. Building
+ needs network access for cargo to fetch the Rust crates.
 

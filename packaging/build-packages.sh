@@ -36,11 +36,13 @@ family() {
     esac
 }
 
-# The source tarball: tracked and new files, without build output or old archives.
+# The source tarball: tracked and new files that exist (deletions need not be committed
+# yet), without build output or old archives.
 mkdir -p "$root/dist"
 tarball="$root/dist/tsunami-ng-$version.tar.gz"
 (cd "$root" && git ls-files -co --exclude-standard -z |
-    grep -zv -e '^dist/' -e '\.tar\.gz$' -e '^autom4te.cache/' -e '\.sxw$' |
+    xargs -0 sh -c 'for f; do [ -e "$f" ] && printf "%s\0" "$f"; done; :' sh |
+    grep -zv -e '^dist/' -e '\.tar\.gz$' |
     tar --null -T - --transform "s,^,tsunami-ng-$version/," -czf "$tarball")
 echo "Source: $tarball"
 

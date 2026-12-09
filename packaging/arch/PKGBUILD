@@ -1,13 +1,13 @@
 # Maintainer: krg3 <krg3@users.noreply.github.com>
 pkgname=tsunami-ng
-pkgver=1.7
+pkgver=2.0
 pkgrel=1
-pkgdesc="Fast file transfers over UDP with the Tsunami protocol"
+pkgdesc="Fast file transfers over encrypted UDP"
 arch=('x86_64' 'aarch64')
 url="https://github.com/krg3/tsunami-ng"
-license=('LicenseRef-Indiana-University')
+license=('GPL-3.0-or-later')
 depends=('python' 'openssh' 'tar')
-makedepends=('gcc' 'make')
+makedepends=('gcc' 'make' 'rust')
 optdepends=('python-gobject: GTK desktop interface'
             'gtk3: GTK desktop interface'
             'pyside6: Qt desktop interface'
@@ -20,14 +20,19 @@ sha256sums=('SKIP')
 
 build() {
   cd "$pkgname-$pkgver"
-  make -f Makefile.tui tui CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS"
+  make -f Makefile.tui tui
   # The copies uploaded to servers are static, so they run on older systems too.
-  make -f Makefile.tui remote CFLAGS="$CFLAGS" LDFLAGS=
+  make -f Makefile.tui remote
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  make -f Makefile.tui test
 }
 
 package() {
   cd "$pkgname-$pkgver"
   make -f Makefile.tui install DESTDIR="$pkgdir"
-  install -Dm644 LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 COMPILING.txt USAGE.txt -t "$pkgdir/usr/share/doc/$pkgname"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 COMPILING.txt -t "$pkgdir/usr/share/doc/$pkgname"
 }

@@ -1,5 +1,5 @@
-/client/tsunami
-/server/tsunamid
+/bin/
+/engine/target/
 /__pycache__/
 /remote/
 /dist/

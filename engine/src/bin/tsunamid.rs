@@ -1,0 +1,832 @@
+//! tsunamid: serves files over the tsunami-ng protocol. The file managers start it with
+//! --managed, either on a server through SSH for downloads or locally for uploads; it can
+//! also run on its own to share files with anyone who has the passphrase.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ring::rand::SystemRandom;
+use tsunami_ng_engine::crypto::{Cipher, Hello, Keys, HELLO_LEN, PREFIX_PUNCH};
+use tsunami_ng_engine::frame::{closed, read_frame, write_frame, FrameReceiver, FrameSender};
+use tsunami_ng_engine::msg::Msg;
+use tsunami_ng_engine::net::{self, MAX_BURST};
+use tsunami_ng_engine::{
+    block_count, block_len, human_rate, human_size, show, Header, BLOCK_SIZE, DEFAULT_PORT, HEADER_LEN, KIND_DATA,
+    KIND_PUNCH, TAG_LEN, VERSION,
+};
+
+/// Rates in bytes per second.
+const MIN_RATE: f64 = 125_000.0; // 1 Mbit/s
+const START_RATE: f64 = 62_500_000.0; // 500 Mbit/s
+const DEFAULT_MAX_RATE: f64 = 5e9; // 40 Gbit/s
+/// How long to wait for a UDP hole punch.
+const PUNCH_WAIT: Duration = Duration::from_secs(3);
+/// Stop sending when the receiver has been silent this long, and give up after the next.
+const QUIET: Duration = Duration::from_secs(2);
+const GIVE_UP: Duration = Duration::from_secs(60);
+/// How far back the baseline loss is looked for, and the packets a rate decision needs.
+const LOSS_WINDOW: Duration = Duration::from_secs(3);
+const MIN_SAMPLE: u64 = 300;
+
+#[derive(Default)]
+struct Sample {
+    interval_us: u64,
+    bytes: u64,
+    arrived: u64,
+    lost: u64,
+}
+
+struct Config {
+    port: u16,
+    bind: Option<IpAddr>,
+    v6: bool,
+    managed: bool,
+    punch: bool,
+    receiver: Option<IpAddr>,
+    managed_dir: Option<Vec<u8>>,
+    files: Vec<Vec<u8>>,
+    secret: Vec<u8>,
+    max_rate: f64,
+    verbose: bool,
+}
+
+const USAGE: &str = "\
+Usage: tsunamid [options] FILE...
+
+Shares the files named to tsunami-ng clients, which request them by the names given.
+
+Options:
+  --port=N             TCP port to listen on (default 46224; 0 picks a free one)
+  --bind=ADDRESS       address to listen on (default: all; 127.0.0.1 with --managed)
+  --v6                 listen on IPv6 (and IPv4 where the system allows)
+  --max-rate=MBITS     never send faster than this many megabits per second
+  --verbose            log each file's progress
+  --managed            run for a file manager: print the port, listen on loopback
+  --upload-receiver=IP send UDP to this address rather than the client's (managed)
+  --punch              offer UDP hole punching to clients behind NAT (managed)
+  --managed-dir=DIR    also serve the files in DIR (managed)
+  --version, --help
+
+The passphrase comes from the TSUNAMI_NG_PASSPHRASE environment variable. Without one,
+anyone who can reach the port can download the shared files (still encrypted in transit).
+";
+
+fn fail(message: &str) -> ! {
+    eprintln!("tsunamid: {message}");
+    std::process::exit(2);
+}
+
+fn parse_args() -> Config {
+    let mut config = Config {
+        port: DEFAULT_PORT,
+        bind: None,
+        v6: false,
+        managed: false,
+        punch: false,
+        receiver: None,
+        managed_dir: None,
+        files: Vec::new(),
+        secret: std::env::var_os("TSUNAMI_NG_PASSPHRASE").map(|s| s.into_vec()).unwrap_or_default(),
+        max_rate: DEFAULT_MAX_RATE,
+        verbose: false,
+    };
+    let mut args = std::env::args_os().skip(1);
+    let mut options = true;
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        if !options || !bytes.starts_with(b"--") {
+            config.files.push(bytes.to_vec());
+            continue;
+        }
+        if bytes == b"--" {
+            options = false;
+            continue;
+        }
+        let text = arg.to_string_lossy().into_owned();
+        let (name, inline) = match text.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (text.clone(), None),
+        };
+        let value = |args: &mut dyn Iterator<Item = OsString>| -> String {
+            inline.clone().or_else(|| args.next().map(|v| v.to_string_lossy().into_owned())).unwrap_or_else(|| fail(&format!("{name} needs a value")))
+        };
+        match name.as_str() {
+            "--port" => config.port = value(&mut args).parse().unwrap_or_else(|_| fail("--port needs a number from 0 to 65535")),
+            "--bind" => config.bind = Some(value(&mut args).parse().unwrap_or_else(|_| fail("--bind needs an IP address"))),
+            "--v6" => config.v6 = true,
+            "--managed" => config.managed = true,
+            "--punch" => config.punch = true,
+            "--verbose" => config.verbose = true,
+            "--upload-receiver" => {
+                config.receiver = Some(value(&mut args).parse().unwrap_or_else(|_| fail("--upload-receiver needs an IP address")))
+            }
+            "--managed-dir" => {
+                let dir = value(&mut args).into_bytes();
+                if !dir.starts_with(b"/") {
+                    fail("--managed-dir needs an absolute path");
+                }
+                config.managed_dir = Some(dir.strip_suffix(b"/").map(|d| d.to_vec()).unwrap_or(dir));
+            }
+            "--max-rate" => {
+                let mbits: f64 = value(&mut args).parse().unwrap_or_else(|_| fail("--max-rate needs megabits per second"));
+                if !(mbits > 0.0) {
+                    fail("--max-rate must be above 0");
+                }
+                config.max_rate = mbits * 125_000.0;
+            }
+            "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("tsunamid (tsunami-ng) {VERSION}");
+                std::process::exit(0);
+            }
+            _ => fail(&format!("unknown option {name}; see --help")),
+        }
+    }
+    if (config.receiver.is_some() || config.punch || config.managed_dir.is_some()) && !config.managed {
+        fail("--upload-receiver, --punch and --managed-dir need --managed");
+    }
+    // The file managers make a random one for each session; a weak one would let anyone
+    // who reaches the port guess their way to the files.
+    if config.managed && config.secret.len() < 32 {
+        fail("--managed needs a passphrase of at least 32 characters in TSUNAMI_NG_PASSPHRASE");
+    }
+    config
+}
+
+impl Config {
+    /// The path to open for a requested name, and whether it must not be a link: only
+    /// the files named on the command line, and plain names inside the managed folder.
+    fn allowed(&self, name: &[u8]) -> Option<(PathBuf, bool)> {
+        if self.files.iter().any(|file| file == name) {
+            return Some((PathBuf::from(OsString::from_vec(name.to_vec())), false));
+        }
+        let dir = self.managed_dir.as_ref()?;
+        let rest = name.strip_prefix(dir.as_slice())?.strip_prefix(b"/")?;
+        if rest.is_empty() || rest.contains(&b'/') || rest == b"." || rest == b".." {
+            return None;
+        }
+        Some((PathBuf::from(OsString::from_vec(name.to_vec())), true))
+    }
+}
+
+fn main() {
+    let config = Arc::new(parse_args());
+    let bind = config.bind.unwrap_or(if config.managed {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else if config.v6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    });
+    let listener = TcpListener::bind((bind, config.port))
+        .unwrap_or_else(|e| fail(&format!("could not listen on TCP port {}: {e}", config.port)));
+    let address = listener.local_addr().unwrap_or_else(|e| fail(&e.to_string()));
+    if config.managed {
+        // The file managers wait for this line before connecting.
+        println!("{}", address.port());
+        let _ = io::stdout().flush();
+    }
+    eprintln!("tsunamid {VERSION} listening on {address}");
+    if config.secret.is_empty() && !config.managed {
+        eprintln!("No passphrase set (TSUNAMI_NG_PASSPHRASE): anyone who can reach this port can download");
+    }
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("Could not accept a connection: {error}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let config = Arc::clone(&config);
+        thread::spawn(move || {
+            let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "client".into());
+            match session(stream, &config) {
+                Ok(()) => {
+                    if config.verbose {
+                        eprintln!("{peer}: session closed");
+                    }
+                }
+                Err(error) => eprintln!("{peer}: {error}"),
+            }
+        });
+    }
+}
+
+fn handshake(stream: &TcpStream, config: &Config) -> Result<(FrameSender, FrameReceiver, Keys, Duration), String> {
+    let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let client_hello = read_frame(&mut reader, HELLO_LEN).map_err(|e| format!("handshake: {e}"))?;
+    let ours = Hello::new(&SystemRandom::new())?;
+    let server_hello = ours.bytes.clone();
+    write_frame(&mut writer, &server_hello).map_err(|e| format!("handshake: {e}"))?;
+    let sent = Instant::now();
+    let keys = ours.finish(&client_hello, &config.secret, &client_hello, &server_hello)?;
+    let mut receiver = FrameReceiver::new(reader, &keys.client_stream);
+    receiver.set_limit(4096);
+    let mut sender = FrameSender::new(writer, &keys.server_stream);
+    let authentic = matches!(receiver.recv(), Ok(Msg::Confirm { proof }) if keys.check_client(&proof));
+    receiver.set_limit(usize::MAX);
+    let rtt = sent.elapsed();
+    if !authentic {
+        // Slow down guessing, and say nothing that would help.
+        thread::sleep(Duration::from_secs(1));
+        return Err("Client authentication failed (wrong passphrase?)".into());
+    }
+    sender
+        .send(&Msg::Welcome { proof: keys.server_proof(), block_size: BLOCK_SIZE as u32 })
+        .map_err(|e| e.to_string())?;
+    Ok((sender, receiver, keys, rtt))
+}
+
+type Control = Receiver<Result<Msg, io::Error>>;
+
+struct Session<'a> {
+    config: &'a Config,
+    peer: SocketAddr,
+    keys: Keys,
+    data: Cipher,
+    tx: FrameSender,
+    control: Control,
+    socket: Option<UdpSocket>,
+    destination: Option<SocketAddr>,
+    gso: bool,
+    max_rate: f64,
+    rtt: Duration,
+    /// Each data packet's number in the session; never repeats, so neither do nonces.
+    seq: u64,
+}
+
+fn session(stream: TcpStream, config: &Config) -> Result<(), String> {
+    let peer = stream.peer_addr().map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let (tx, mut rx, keys, rtt) = handshake(&stream, config)?;
+    let _ = stream.set_read_timeout(None);
+    if config.verbose {
+        eprintln!("{peer}: client authenticated");
+    }
+    let (forward, control) = mpsc::channel();
+    let reader = thread::spawn(move || loop {
+        let result = rx.recv();
+        let stop = result.is_err();
+        if forward.send(result).is_err() || stop {
+            break;
+        }
+    });
+    let data = Cipher::new(&keys.data);
+    let mut session = Session {
+        config,
+        peer,
+        keys,
+        data,
+        tx,
+        control,
+        socket: None,
+        destination: None,
+        gso: false,
+        max_rate: config.max_rate,
+        rtt,
+        seq: 0,
+    };
+    let result = session.run();
+    if let Err(message) = &result {
+        let _ = session.tx.send(&Msg::Fail { message: message.clone() });
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = reader.join();
+    result
+}
+
+/// Why a file transfer ended early.
+enum Stop {
+    /// Only this file: tell the client and carry on.
+    Refuse(String),
+    /// The session is over.
+    End(String),
+}
+
+impl<'a> Session<'a> {
+    fn run(&mut self) -> Result<(), String> {
+        loop {
+            match self.control.recv() {
+                Ok(Ok(Msg::Hello { udp_port, punch, max_rate })) => self.hello(udp_port, punch, max_rate)?,
+                Ok(Ok(Msg::List)) => self.listing()?,
+                Ok(Ok(Msg::Get { file, name, resume_offset, resume_size })) => {
+                    match self.serve(file, &name, resume_offset, resume_size) {
+                        Ok(()) => {}
+                        Err(Stop::Refuse(message)) => {
+                            eprintln!("{}: refused {}: {message}", self.peer, show(&name));
+                            self.send(&Msg::Refuse { file, message })?;
+                        }
+                        Err(Stop::End(message)) => return Err(message),
+                    }
+                }
+                Ok(Ok(Msg::Bye)) => return Ok(()),
+                // Late messages about a file that already finished.
+                Ok(Ok(Msg::Feedback { .. } | Msg::Complete { .. } | Msg::Abort { .. })) => {}
+                Ok(Ok(Msg::Fail { message })) => return Err(format!("the client gave up: {message}")),
+                Ok(Ok(other)) => return Err(format!("unexpected message from the client: {other:?}")),
+                Ok(Err(error)) if closed(&error) => return Ok(()),
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
+    fn send(&mut self, msg: &Msg) -> Result<(), String> {
+        self.tx.send(msg).map_err(|e| format!("lost the connection to the client: {e}"))
+    }
+
+    fn listing(&mut self) -> Result<(), String> {
+        let entries = self
+            .config
+            .files
+            .iter()
+            .filter_map(|name| {
+                let metadata = std::fs::metadata(OsString::from_vec(name.clone())).ok()?;
+                metadata.is_file().then(|| (name.clone(), metadata.len()))
+            })
+            .collect();
+        self.send(&Msg::Listing { entries })
+    }
+
+    /// Choose where UDP goes: where the client's punch came from, else the receiver
+    /// address the file manager gave, else the client's own address.
+    fn hello(&mut self, udp_port: u16, punch: bool, max_rate: u64) -> Result<(), String> {
+        if self.socket.is_some() {
+            return Err("the client said hello twice".into());
+        }
+        let socket = net::bind_udp().map_err(|e| format!("could not open a UDP socket: {e}"))?;
+        net::set_buffers(&socket, 1 << 20, 8 << 20);
+        self.gso = net::enable_gso(&socket, HEADER_LEN + BLOCK_SIZE + TAG_LEN);
+        if max_rate > 0 {
+            self.max_rate = self.max_rate.min(max_rate as f64).max(MIN_RATE);
+        }
+        let fallback = SocketAddr::new(self.config.receiver.unwrap_or(self.peer.ip()), udp_port);
+        let mut destination = None;
+        if self.config.punch && punch {
+            let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+            self.send(&Msg::Ready { punch_port: port })?;
+            destination = self.wait_for_punch(&socket);
+        } else {
+            self.send(&Msg::Ready { punch_port: 0 })?;
+        }
+        let text = match destination {
+            Some(address) => format!("UDP hole punch received; sending to {}", net::plain(address)),
+            None if self.config.punch && punch => {
+                format!("No UDP hole punch arrived within {} seconds; sending to {fallback}", PUNCH_WAIT.as_secs())
+            }
+            None => format!("Sending UDP to {fallback}"),
+        };
+        if self.config.verbose || self.config.punch {
+            eprintln!("{}: {text}", self.peer);
+        }
+        self.destination = Some(net::reachable(&socket, destination.unwrap_or(fallback)));
+        self.socket = Some(socket);
+        self.send(&Msg::PunchResult { text })
+    }
+
+    fn wait_for_punch(&self, socket: &UdpSocket) -> Option<SocketAddr> {
+        let cipher = Cipher::new(&self.keys.punch);
+        let deadline = Instant::now() + PUNCH_WAIT;
+        let mut buffer = [0u8; 256];
+        let _ = net::set_timeout(socket, Duration::from_millis(50));
+        while Instant::now() < deadline {
+            let Ok((length, from)) = socket.recv_from(&mut buffer) else { continue };
+            let packet = &mut buffer[..length];
+            let Some(header) = Header::read(packet) else { continue };
+            if header.kind != KIND_PUNCH {
+                continue;
+            }
+            let (head, body) = packet.split_at_mut(HEADER_LEN);
+            if cipher.open(PREFIX_PUNCH, header.seq, head, body).is_some_and(|plain| plain == b"punch") {
+                return Some(from);
+            }
+        }
+        None
+    }
+
+    fn serve(&mut self, file_id: u32, name: &[u8], resume_offset: u64, resume_size: u64) -> Result<(), Stop> {
+        let (Some(destination), Some(socket)) = (self.destination, self.socket.take()) else {
+            return Err(Stop::End("the client asked for a file before saying hello".into()));
+        };
+        let result = self.serve_with(file_id, name, resume_offset, resume_size, &socket, destination);
+        self.socket = Some(socket);
+        result
+    }
+
+    fn serve_with(
+        &mut self,
+        file_id: u32,
+        name: &[u8],
+        resume_offset: u64,
+        resume_size: u64,
+        socket: &UdpSocket,
+        destination: SocketAddr,
+    ) -> Result<(), Stop> {
+        let Some((path, no_links)) = self.config.allowed(name) else {
+            return Err(Stop::Refuse(format!("{} is not shared by this server", show(name))));
+        };
+        let flags = libc::O_CLOEXEC | if no_links { libc::O_NOFOLLOW } else { 0 };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&path)
+            .map_err(|e| Stop::Refuse(format!("Could not open {}: {e}", path.display())))?;
+        let metadata = file.metadata().map_err(|e| Stop::Refuse(e.to_string()))?;
+        if !metadata.is_file() {
+            return Err(Stop::Refuse(format!("{} is not a regular file", path.display())));
+        }
+        let size = metadata.len();
+        let blocks = block_count(size, BLOCK_SIZE);
+        let start = if resume_size == size && resume_offset > 0 && resume_offset <= size {
+            resume_offset / BLOCK_SIZE as u64
+        } else {
+            0
+        };
+        // SAFETY: advice about an open descriptor.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        self.send(&Msg::FileInfo { file: file_id, size, start_block: start }).map_err(Stop::End)?;
+        if self.config.verbose {
+            eprintln!("{}: sending {} ({})", self.peer, path.display(), human_size(size as f64));
+        }
+        let mut blaster = Blaster::new(file_id, size, blocks, start, self.max_rate, self.rtt);
+        let began = Instant::now();
+        let outcome = blaster.run(self, &file, socket, destination);
+        let elapsed = began.elapsed().as_secs_f64().max(1e-6);
+        if let Ok(aborted) = &outcome {
+            self.send(&Msg::Finished { file: file_id, packets: blaster.packets, resent: blaster.resent })
+                .map_err(Stop::End)?;
+            if self.config.verbose || *aborted {
+                let sent = (blocks - start) * BLOCK_SIZE as u64;
+                eprintln!(
+                    "{}: {} {} in {:.1}s ({}), {} blocks resent{}",
+                    self.peer,
+                    if *aborted { "stopped" } else { "sent" },
+                    path.display(),
+                    elapsed,
+                    human_rate(sent as f64 / elapsed),
+                    blaster.resent,
+                    if *aborted { " (the receiver stopped it)" } else { "" }
+                );
+            }
+        }
+        outcome.map(|_| ())
+    }
+}
+
+/// Sends one file's blocks at a paced rate, resending what the receiver reports missing.
+struct Blaster {
+    file_id: u32,
+    size: u64,
+    blocks: u64,
+    start: u64,
+    /// The next block never sent.
+    next: u64,
+    /// Ranges to send again, start..end.
+    queue: VecDeque<(u64, u64)>,
+    rate: f64,
+    max_rate: f64,
+    /// Doubling the rate quickly until the first loss.
+    startup: bool,
+    /// When the next burst may go.
+    due: Instant,
+    /// No decreases until then, so loss from before a decrease is not counted twice.
+    hold: Instant,
+    hold_for: Duration,
+    /// Whether the rate held sending back since the last feedback.
+    limited: bool,
+    /// Feedback gathered toward the next rate decision, and recent losses.
+    sample: Sample,
+    losses: VecDeque<(Instant, f64)>,
+    debug: bool,
+    debug_at: Instant,
+    sent_bytes: u64,
+    since: Instant,
+    last_feedback: Instant,
+    end_sent: bool,
+    packets: u64,
+    resent: u64,
+    buffer: Vec<u8>,
+    chosen: Vec<u64>,
+}
+
+impl Blaster {
+    fn new(file_id: u32, size: u64, blocks: u64, start: u64, max_rate: f64, rtt: Duration) -> Blaster {
+        let now = Instant::now();
+        Blaster {
+            file_id,
+            size,
+            blocks,
+            start,
+            next: start,
+            queue: VecDeque::new(),
+            rate: START_RATE.min(max_rate),
+            max_rate,
+            startup: true,
+            due: now,
+            hold: now,
+            hold_for: (rtt * 2).max(Duration::from_millis(40)),
+            limited: false,
+            sample: Sample::default(),
+            losses: VecDeque::new(),
+            debug: std::env::var_os("TSUNAMI_NG_DEBUG").is_some(),
+            debug_at: now,
+            sent_bytes: 0,
+            since: now,
+            last_feedback: now,
+            end_sent: false,
+            packets: 0,
+            resent: 0,
+            buffer: vec![0u8; MAX_BURST * (HEADER_LEN + BLOCK_SIZE + TAG_LEN)],
+            chosen: Vec::with_capacity(MAX_BURST),
+        }
+    }
+
+    /// Ok(true) if the receiver stopped the file, Ok(false) once it has every block.
+    fn run(&mut self, session: &mut Session, file: &File, socket: &UdpSocket, destination: SocketAddr) -> Result<bool, Stop> {
+        loop {
+            loop {
+                match session.control.try_recv() {
+                    Ok(message) => {
+                        if let Some(done) = self.handle(message)? {
+                            return Ok(done);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return Err(Stop::End("lost the connection to the client".into())),
+                }
+            }
+            let quiet = self.last_feedback.elapsed();
+            if quiet > GIVE_UP {
+                return Err(Stop::End("the receiver stopped responding".into()));
+            }
+            if quiet > QUIET || !self.choose() {
+                if !self.end_sent && self.next >= self.blocks && quiet <= QUIET {
+                    session.send(&Msg::EndOfData { file: self.file_id }).map_err(Stop::End)?;
+                    self.end_sent = true;
+                }
+                match session.control.recv_timeout(Duration::from_millis(10)) {
+                    Ok(message) => {
+                        if let Some(done) = self.handle(message)? {
+                            return Ok(done);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err(Stop::End("lost the connection to the client".into())),
+                }
+                self.due = self.due.max(Instant::now());
+                continue;
+            }
+            self.limited = true;
+            let length = self.fill(session, file)?;
+            self.transmit(session, socket, destination, length)?;
+            self.pace(length);
+        }
+    }
+
+    fn handle(&mut self, message: Result<Msg, io::Error>) -> Result<Option<bool>, Stop> {
+        match message {
+            Ok(Msg::Feedback { file, interval_us, received_bytes, arrived, lost, ranges, .. }) if file == self.file_id => {
+                self.feedback(interval_us, received_bytes, arrived, lost, &ranges);
+                Ok(None)
+            }
+            Ok(Msg::Complete { file }) if file == self.file_id => Ok(Some(false)),
+            Ok(Msg::Abort { file }) if file == self.file_id => Ok(Some(true)),
+            Ok(Msg::Feedback { .. } | Msg::Complete { .. } | Msg::Abort { .. }) => Ok(None),
+            Ok(Msg::Fail { message }) => Err(Stop::End(format!("the client gave up: {message}"))),
+            Ok(Msg::Bye) => Err(Stop::End("the client left mid-file".into())),
+            Ok(other) => Err(Stop::End(format!("unexpected message during a transfer: {other:?}"))),
+            Err(error) if closed(&error) => Err(Stop::End("the client closed the connection mid-file".into())),
+            Err(error) => Err(Stop::End(error.to_string())),
+        }
+    }
+
+    fn feedback(&mut self, interval_us: u32, received_bytes: u64, arrived: u32, lost: u32, ranges: &[(u64, u32)]) {
+        let now = Instant::now();
+        self.last_feedback = now;
+        for &(start, count) in ranges {
+            // Only blocks already sent can be sent again.
+            let end = start.saturating_add(count as u64).min(self.next);
+            let start = start.max(self.start);
+            if start < end {
+                self.queue.push_back((start, end));
+            }
+        }
+        let sample = &mut self.sample;
+        sample.interval_us += interval_us as u64;
+        sample.bytes += received_bytes;
+        sample.arrived += arrived as u64;
+        sample.lost += lost as u64;
+        // Judge loss over enough packets that chance does not decide.
+        if sample.arrived + sample.lost >= MIN_SAMPLE || (sample.interval_us >= 1_000_000 && sample.arrived > 0) {
+            let sample = std::mem::take(&mut self.sample);
+            self.adjust(now, sample);
+        }
+    }
+
+    /// Set the rate from a sample of feedback. Loss that stays whatever the rate (a lossy
+    /// link rather than a full one) is the baseline: the 10th percentile of recent samples,
+    /// at most 30%. Loss clearly above it means the path is full.
+    fn adjust(&mut self, now: Instant, sample: Sample) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        let sent_rate = if elapsed > 0.0 { self.sent_bytes as f64 / elapsed } else { 0.0 };
+        let limited = std::mem::replace(&mut self.limited, false);
+        self.sent_bytes = 0;
+        self.since = now;
+        let packets = (sample.arrived + sample.lost) as f64;
+        let loss = sample.lost as f64 / packets;
+        let delivered = sample.bytes as f64 * 1e6 / sample.interval_us.max(1) as f64;
+        self.losses.push_back((now, loss));
+        while self.losses.front().is_some_and(|(t, _)| now - *t > LOSS_WINDOW) {
+            self.losses.pop_front();
+        }
+        let mut recent: Vec<f64> = self.losses.iter().map(|(_, l)| *l).collect();
+        recent.sort_by(|a, b| a.total_cmp(b));
+        let baseline = recent[recent.len() / 10].min(0.3);
+        // Three standard errors of a sample this size, so noise is not taken for a change.
+        let noise = 3.0 * (baseline.max(0.001) * (1.0 - baseline) / packets).sqrt();
+        if loss > baseline + 0.03 + noise {
+            self.startup = false;
+            if now >= self.hold {
+                // Just under what the path carried, so its queue drains; never below half at
+                // a time.
+                let carried = 0.95 * delivered / (1.0 - baseline);
+                self.rate = (self.rate * 0.97).min(carried.max(self.rate * 0.5)).max(MIN_RATE);
+                self.hold = now + self.hold_for;
+            }
+        } else if loss <= baseline + 0.01 + noise && limited {
+            let factor = if self.startup { 1.5 } else { 1.02 };
+            // Never far ahead of what actually went out, as when the disk is the limit.
+            self.rate = (self.rate * factor).min((sent_rate * 2.0).max(MIN_RATE)).min(self.max_rate).max(MIN_RATE);
+        }
+        if self.debug && now - self.debug_at > Duration::from_millis(200) {
+            self.debug_at = now;
+            eprintln!(
+                "rate {:.0} Mbit/s, sent {:.0}, delivered {:.0}, loss {:.3} of {} (baseline {:.3}), queue {} ranges, next {}/{}",
+                self.rate * 8e-6, sent_rate * 8e-6, delivered * 8e-6, loss, packets, baseline, self.queue.len(), self.next, self.blocks
+            );
+        }
+    }
+
+    /// Pick the next burst of blocks: resends first, then new ones. False if none.
+    fn choose(&mut self) -> bool {
+        self.chosen.clear();
+        let burst = ((self.rate * 0.0005) as usize / (HEADER_LEN + BLOCK_SIZE + TAG_LEN)).clamp(1, MAX_BURST);
+        while self.chosen.len() < burst {
+            let block = if let Some(range) = self.queue.front_mut() {
+                let block = range.0;
+                range.0 += 1;
+                if range.0 >= range.1 {
+                    self.queue.pop_front();
+                }
+                self.resent += 1;
+                block
+            } else if self.next < self.blocks {
+                self.next += 1;
+                self.next - 1
+            } else {
+                break;
+            };
+            self.chosen.push(block);
+            // Packets in one send must be the same length, so a short last block ends it.
+            if block_len(block, self.size, BLOCK_SIZE) < BLOCK_SIZE {
+                break;
+            }
+        }
+        !self.chosen.is_empty()
+    }
+
+    /// Read the chosen blocks into packets and encrypt them; returns the bytes to send.
+    fn fill(&mut self, session: &mut Session, file: &File) -> Result<usize, Stop> {
+        let slot = HEADER_LEN + BLOCK_SIZE + TAG_LEN;
+        let mut index = 0;
+        while index < self.chosen.len() {
+            // Read each run of consecutive blocks with one call, straight into the packets.
+            let mut end = index + 1;
+            while end < self.chosen.len() && self.chosen[end] == self.chosen[end - 1] + 1 {
+                end += 1;
+            }
+            let mut iovecs: Vec<libc::iovec> = (index..end)
+                .map(|i| {
+                    let length = block_len(self.chosen[i], self.size, BLOCK_SIZE);
+                    libc::iovec {
+                        iov_base: self.buffer[i * slot + HEADER_LEN..].as_mut_ptr() as *mut libc::c_void,
+                        iov_len: length,
+                    }
+                })
+                .collect();
+            let wanted: usize = iovecs.iter().map(|v| v.iov_len).sum();
+            let offset = self.chosen[index] * BLOCK_SIZE as u64;
+            let mut got = 0usize;
+            while got < wanted {
+                // Skip what earlier reads filled.
+                let mut skip = got;
+                let mut first = 0;
+                while skip >= iovecs[first].iov_len {
+                    skip -= iovecs[first].iov_len;
+                    first += 1;
+                }
+                iovecs[first].iov_base = unsafe { (iovecs[first].iov_base as *mut u8).add(skip) } as *mut libc::c_void;
+                iovecs[first].iov_len -= skip;
+                // SAFETY: the iovecs point into self.buffer, within each packet's slot.
+                let read = unsafe {
+                    libc::preadv(
+                        file.as_raw_fd(),
+                        iovecs[first..].as_ptr(),
+                        (iovecs.len() - first) as libc::c_int,
+                        (offset + got as u64) as libc::off_t,
+                    )
+                };
+                if read < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(Stop::Refuse(format!("Could not read the file: {error}")));
+                }
+                if read == 0 {
+                    return Err(Stop::Refuse("The file shrank while it was being sent".into()));
+                }
+                got += read as usize;
+                // Put the adjusted iovec back to its packet's start for the next round.
+                iovecs[first].iov_len += skip;
+                iovecs[first].iov_base = unsafe { (iovecs[first].iov_base as *mut u8).sub(skip) } as *mut libc::c_void;
+            }
+            index = end;
+        }
+        let mut length = 0;
+        for (i, &block) in self.chosen.iter().enumerate() {
+            let payload = block_len(block, self.size, BLOCK_SIZE);
+            let packet = &mut self.buffer[i * slot..i * slot + HEADER_LEN + payload + TAG_LEN];
+            let header = Header { kind: KIND_DATA, file: self.file_id, seq: session.seq, block };
+            session.seq += 1;
+            let (head, rest) = packet.split_at_mut(HEADER_LEN);
+            header.write(head);
+            let (body, tag) = rest.split_at_mut(payload);
+            tag.copy_from_slice(&session.data.seal(self.file_id, header.seq, head, body));
+            length = i * slot + HEADER_LEN + payload + TAG_LEN;
+        }
+        Ok(length)
+    }
+
+    fn transmit(&mut self, session: &mut Session, socket: &UdpSocket, destination: SocketAddr, length: usize) -> Result<(), Stop> {
+        let slot = HEADER_LEN + BLOCK_SIZE + TAG_LEN;
+        let data = &self.buffer[..length];
+        let mut attempts = 0;
+        loop {
+            match net::send_packets(socket, data, slot, session.gso, destination) {
+                Ok(()) => break,
+                Err(error) if session.gso && matches!(error.raw_os_error(), Some(libc::EIO) | Some(libc::EINVAL)) => {
+                    // The path cannot segment for us after all; send packet by packet.
+                    net::disable_gso(socket);
+                    session.gso = false;
+                }
+                Err(error)
+                    if attempts < 1000
+                        && matches!(error.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::EAGAIN) | Some(libc::ECONNREFUSED)) =>
+                {
+                    attempts += 1;
+                    thread::sleep(Duration::from_micros(500));
+                }
+                Err(error) => return Err(Stop::End(format!("could not send UDP to {destination}: {error}"))),
+            }
+        }
+        self.packets += self.chosen.len() as u64;
+        self.sent_bytes += length as u64;
+        Ok(())
+    }
+
+    fn pace(&mut self, length: usize) {
+        self.due += Duration::from_secs_f64(length as f64 / self.rate);
+        let now = Instant::now();
+        if self.due > now {
+            let wait = self.due - now;
+            if wait > Duration::from_micros(300) {
+                thread::sleep(wait - Duration::from_micros(100));
+            }
+            while Instant::now() < self.due {
+                std::hint::spin_loop();
+            }
+        } else if now - self.due > Duration::from_millis(5) {
+            // Behind (a slow disk, say): carry on from now rather than burst to catch up.
+            self.due = now;
+        }
+    }
+}

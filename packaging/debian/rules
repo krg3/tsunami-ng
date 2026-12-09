@@ -1,20 +1,20 @@
 #!/usr/bin/make -f
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+# Keep cargo's downloads inside the build tree.
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
 
 %:
 	dh $@ --with python3
 
-# The shipped autotools files are for the old build; packages use Makefile.tui.
-override_dh_autoreconf:
-
 override_dh_auto_configure:
 
 override_dh_auto_build:
-	$(MAKE) -f Makefile.tui tui CFLAGS="$(CFLAGS)" CPPFLAGS="$(CPPFLAGS)" LDFLAGS="$(LDFLAGS)"
+	$(MAKE) -f Makefile.tui tui
 	# The copies uploaded to servers are static, so they run on older systems too.
-	$(MAKE) -f Makefile.tui remote CFLAGS="$(CFLAGS)" CPPFLAGS="$(CPPFLAGS)" LDFLAGS=
+	$(MAKE) -f Makefile.tui remote
 
 override_dh_auto_test:
+	$(MAKE) -f Makefile.tui test
 
 override_dh_auto_install:
 	$(MAKE) -f Makefile.tui install DESTDIR=$(CURDIR)/debian/tsunami-ng PYCOMPILE=0
@@ -23,4 +23,4 @@ override_dh_python3:
 	dh_python3 usr/lib/tsunami-ng
 
 override_dh_auto_clean:
-	rm -rf client/tsunami server/tsunamid remote
+	rm -rf bin remote engine/target debian/cargo-home

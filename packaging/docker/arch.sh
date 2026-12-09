@@ -2,7 +2,7 @@
 # Inside an Arch Linux container: build the package into /out. makepkg refuses
 # to run as root, so it runs as a throwaway user.
 set -eu
-pacman -Syu --noconfirm --needed base-devel python >/dev/null
+pacman -Syu --noconfirm --needed base-devel python rust >/dev/null
 useradd -m builder
 work=/home/builder/build
 mkdir -p "$work"

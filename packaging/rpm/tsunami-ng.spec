@@ -2,14 +2,16 @@
 %global debug_package %{nil}
 
 Name:           tsunami-ng
-Version:        %{?pkg_version}%{!?pkg_version:1.7}
+Version:        %{?pkg_version}%{!?pkg_version:2.0}
 Release:        1%{?dist}
-Summary:        Fast file transfers over UDP with the Tsunami protocol
-License:        LicenseRef-Indiana-University
+Summary:        Fast file transfers over encrypted UDP
+License:        GPL-3.0-or-later
 URL:            https://github.com/krg3/tsunami-ng
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  gcc
+BuildRequires:  cargo
+BuildRequires:  rust >= 1.75
 BuildRequires:  make
 BuildRequires:  python3
 %if 0%{?suse_version}
@@ -35,10 +37,11 @@ Suggests:       python3-pyqt6
 
 %description
 Tsunami NG is a two-pane file manager for moving large files quickly
-between machines. It logs in over SSH, installs the Tsunami sender or
-receiver on the server when needed, and sends file data over UDP with
-the Tsunami protocol, which keeps long, fast or lossy links busy where
-TCP slows down. Small files go many at a time through the SSH session.
+between machines. It logs in over SSH, installs its sender or receiver
+on the server when needed, and sends file data over encrypted UDP at
+the speed the path allows, which keeps long, fast or lossy links busy
+where TCP slows down. Small files go many at a time through the SSH
+session.
 
 It offers a desktop interface (GTK, or Qt on KDE Plasma and similar
 desktops) and a terminal interface, a transfer queue with priorities,
@@ -48,16 +51,19 @@ resumable transfers, optional compression and SHA-256 verification.
 %autosetup
 
 %build
-make -f Makefile.tui tui CFLAGS="%{optflags}" LDFLAGS="%{?build_ldflags}"
+make -f Makefile.tui tui
 # The copies uploaded to servers are static, so they run on older systems too.
-make -f Makefile.tui remote CFLAGS="%{optflags}" LDFLAGS=
+make -f Makefile.tui remote
+
+%check
+make -f Makefile.tui test
 
 %install
 make -f Makefile.tui install DESTDIR=%{buildroot} PYCOMPILE=1
 
 %files
-%license LICENSE.txt
-%doc COMPILING.txt USAGE.txt
+%license LICENSE
+%doc COMPILING.txt
 %{_bindir}/tsunami-ng
 %{_bindir}/tsunami-ng-gui
 %{_prefix}/lib/tsunami-ng
@@ -68,5 +74,5 @@ make -f Makefile.tui install DESTDIR=%{buildroot} PYCOMPILE=1
 %{_datadir}/icons/hicolor/512x512/apps/tsunami-ng.png
 
 %changelog
-* Wed Dec 09 2026 krg3 <krg3@users.noreply.github.com> - 1.7-1
+* Wed Dec 09 2026 krg3 <krg3@users.noreply.github.com> - 2.0-1
 - Packaged for Fedora, CentOS Stream, Rocky Linux and openSUSE

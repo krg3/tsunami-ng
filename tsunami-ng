@@ -22,14 +22,30 @@ class Palette:
 # Use xterm palette indices so themes work without changing terminal colors.
 CLASSIC_PALETTE = Palette(body=(7, 4), header=(0, 6), selection=(0, 6),
                           directory=(7, 4), timestamp=(7, 4))
+# Each theme: its name, a palette of xterm-256 colour indices close to the theme's own
+# colours, and one of the 16 basic colours for terminals without 256.
 THEMES = {
     "classic": ("Classic", CLASSIC_PALETTE, CLASSIC_PALETTE),
-    "solarized": (
-        "Solarized Dark",
-        Palette(body=(109, 234), header=(234, 37), selection=(230, 24),
-                directory=(37, 234), timestamp=(136, 234)),
-        Palette(body=(7, 0), header=(0, 6), selection=(7, 4),
-                directory=(6, 0), timestamp=(3, 0)),
+    "catppuccin": (
+        "Catppuccin Mocha",
+        Palette(body=(189, 235), header=(235, 183), selection=(235, 147),
+                directory=(111, 235), timestamp=(216, 235)),
+        Palette(body=(7, 0), header=(0, 5), selection=(0, 4),
+                directory=(4, 0), timestamp=(3, 0)),
+    ),
+    "gruvbox": (
+        "Gruvbox Dark",
+        Palette(body=(223, 235), header=(235, 214), selection=(235, 108),
+                directory=(108, 235), timestamp=(208, 235)),
+        Palette(body=(7, 0), header=(0, 3), selection=(0, 2),
+                directory=(2, 0), timestamp=(3, 0)),
+    ),
+    "tokyonight": (
+        "Tokyo Night",
+        Palette(body=(189, 234), header=(234, 111), selection=(189, 61),
+                directory=(141, 234), timestamp=(215, 234)),
+        Palette(body=(7, 0), header=(0, 4), selection=(7, 5),
+                directory=(5, 0), timestamp=(3, 0)),
     ),
     "dracula": (
         "Dracula",
@@ -37,6 +53,20 @@ THEMES = {
                 directory=(84, 236), timestamp=(141, 236)),
         Palette(body=(7, 0), header=(7, 5), selection=(0, 7),
                 directory=(2, 0), timestamp=(5, 0)),
+    ),
+    "nord": (
+        "Nord",
+        Palette(body=(253, 236), header=(236, 110), selection=(255, 67),
+                directory=(109, 236), timestamp=(222, 236)),
+        Palette(body=(7, 0), header=(0, 6), selection=(7, 4),
+                directory=(6, 0), timestamp=(3, 0)),
+    ),
+    "solarized": (
+        "Solarized Dark",
+        Palette(body=(109, 234), header=(234, 37), selection=(230, 24),
+                directory=(37, 234), timestamp=(136, 234)),
+        Palette(body=(7, 0), header=(0, 6), selection=(7, 4),
+                directory=(6, 0), timestamp=(3, 0)),
     ),
 }
 
@@ -76,7 +106,7 @@ HELP = (
     ("Connection and screen", None),
     ("F2", "connect: pick a saved server (Enter connects, E edits, D deletes)"),
     ("F6", "refresh both panes"),
-    ("F4", "next colour theme"),
+    ("F4", "preferences: colour theme, checks, compression, hidden files"),
     ("F9", "menu bar; F10 or q quits"),
     ("Esc", "close the queue or log, or clear the filter"),
     ("? or F1", "this help"),
@@ -146,13 +176,95 @@ class TerminalManager(FileManager):
         self.timestamp_style = curses.color_pair(5)
         self.screen.clearok(True)
 
-    def cycle_theme(self):
-        choices = list(THEMES)
-        self.theme = choices[(choices.index(self.theme) + 1) % len(choices)]
+    def choose_theme(self, theme):
+        """Use and save a theme; it may already be showing as a preview."""
+        self.theme = theme
         self.apply_theme()
         self.config_dirty = True
         self.save_config()
-        self.log(f"Theme set to {THEMES[self.theme][0]}")
+        self.log(f"Theme set to {THEMES[theme][0]}")
+
+    def preferences(self):
+        """F4: a window to choose the theme and turn settings on or off. Moving over a theme
+        previews it; Enter, Space or a click chooses it, and Esc closes, going back to the
+        chosen theme if another was only previewed."""
+        toggles = (("Check transfers with SHA-256", lambda: self.verify, lambda: self.set_verify(not self.verify)),
+                   ("Compress large files", lambda: self.compress, lambda: self.set_compress(not self.compress)),
+                   ("Show hidden files", lambda: self.show_hidden, self.toggle_hidden))
+        rows = [("Theme", None), *((name, ("theme", name)) for name in THEMES), ("", None),
+                ("Settings", None), *((label, ("toggle", index)) for index, (label, _, _) in enumerate(toggles))]
+        choosable = [index for index, (_, action) in enumerate(rows) if action]
+        cursor = next(index for index, (_, action) in enumerate(rows) if action == ("theme", self.theme))
+        chosen = self.theme
+
+        def choose(action):
+            nonlocal chosen
+            if action[0] == "theme":
+                if action[1] != chosen:
+                    chosen = action[1]
+                    self.choose_theme(chosen)
+            else:
+                toggles[action[1]][2]()
+                self.save_config()
+
+        while True:
+            self.render()
+            height, width = self.screen.getmaxyx()
+            if height < len(rows) + 4 or width < 48:
+                return
+            box = 44
+            left, top = (width - box) // 2, (height - len(rows) - 2) // 2
+            draw(self.screen, top, left, " Preferences ".center(box), box, self.selection_style)
+            for row, (label, action) in enumerate(rows):
+                if action is None:
+                    text, style = f" {label}", self.header_style | curses.A_BOLD
+                else:
+                    if action[0] == "theme":
+                        mark = "(•)" if action[1] == chosen else "( )"
+                        label = THEMES[action[1]][0]
+                    else:
+                        mark = "[x]" if toggles[action[1]][1]() else "[ ]"
+                    text = f"   {mark} {label}"
+                    style = self.selection_style if row == cursor else self.header_style
+                draw(self.screen, top + 1 + row, left, fit(text, box, pad=True), box, style)
+            draw(self.screen, top + 1 + len(rows), left,
+                 fit(" Enter or Space chooses  ·  Esc closes", box, pad=True), box, self.selection_style)
+            self.screen.refresh()
+            key = self.screen.getch()
+            if key == -1:
+                self.poll_tasks()
+                continue
+            if key == curses.KEY_MOUSE:
+                event = self.mouse()
+                if not event or event[0] not in ("click", "double"):
+                    continue
+                _, row, column = event
+                index = row - top - 1
+                if not left <= column < left + box or not 0 <= index < len(rows):
+                    key = 27            # a click outside the window closes it
+                elif rows[index][1]:
+                    cursor = index
+                    choose(rows[index][1])
+                    continue
+                else:
+                    continue
+            if key in (curses.KEY_UP, curses.KEY_DOWN):
+                step = 1 if key == curses.KEY_DOWN else -1
+                cursor = choosable[(choosable.index(cursor) + step) % len(choosable)]
+                action = rows[cursor][1]
+                if action[0] == "theme":
+                    self.theme = action[1]      # preview without saving
+                    self.apply_theme()
+                elif self.theme != chosen:
+                    self.theme = chosen
+                    self.apply_theme()
+            elif key in (10, 13, curses.KEY_ENTER, ord(" ")):
+                choose(rows[cursor][1])
+            elif key in (27, curses.KEY_F4, ord("q")):
+                if self.theme != chosen:
+                    self.theme = chosen
+                    self.apply_theme()
+                return
 
     def prompt(self, label, default):
         value = default
@@ -582,7 +694,7 @@ class TerminalManager(FileManager):
             if latest:
                 status += f"   ·   {latest}"
             draw(self.screen, height - 2, 0, status, width)
-        keys = ((1, "Help"), (2, "Connect"), (3, "Queue"), (4, "Theme"), (5, "Copy"), (6, "Refresh"),
+        keys = ((1, "Help"), (2, "Connect"), (3, "Queue"), (4, "Options"), (5, "Copy"), (6, "Refresh"),
                 (7, "Log"), (8, "Cancel"), (9, "Menu"), (10, "Quit"))
         if width < 76:
             keys = tuple(item for item in keys if item[0] in (1, 2, 5, 7, 9, 10))
@@ -606,7 +718,7 @@ class TerminalManager(FileManager):
             (("Commands", 16), (("Connect", curses.KEY_F2), ("Transfer queue", curses.KEY_F3),
                                 ("Transfer log", curses.KEY_F7), ("Cancel operation", curses.KEY_F8),
                                 ("Help", curses.KEY_F1), ("Quit", curses.KEY_F10))),
-            (("Options", 27), (("Cycle theme", curses.KEY_F4), ("Toggle hidden", ord(".")),
+            (("Options", 27), (("Preferences", curses.KEY_F4), ("Toggle hidden", ord(".")),
                                ("Verify transfers", ord("v")), ("Compression", ord("z")))),
             (("Right", 37), (("Focus remote", curses.KEY_RIGHT), ("Refresh", curses.KEY_F6))),
         )
@@ -760,7 +872,7 @@ class TerminalManager(FileManager):
             elif key == curses.KEY_F3:
                 self.toggle_drawer("Queue")
             elif key == curses.KEY_F4:
-                self.cycle_theme()
+                self.preferences()
             elif key == curses.KEY_F5:
                 self.copy()
             elif key == curses.KEY_F6:

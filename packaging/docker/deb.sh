@@ -3,7 +3,7 @@
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends build-essential debhelper dh-python python3 libc6-dev >/dev/null
+apt-get install -y -qq --no-install-recommends build-essential debhelper dh-python python3 libc6-dev cargo rustc >/dev/null
 . /etc/os-release
 work=$(mktemp -d)
 tar -xzf /source.tar.gz -C "$work"

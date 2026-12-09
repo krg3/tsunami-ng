@@ -58,6 +58,7 @@ class FileEntry:
 
 
 GUI_THEMES = ("system", "light", "dark")
+TERMINAL_THEMES = ("classic", "catppuccin", "gruvbox", "tokyonight", "dracula", "nord", "solarized")
 TOOLKITS = ("auto", "gtk", "qt")    # desktop interface; auto picks Qt on KDE Plasma and similar desktops
 
 # Transfer priorities from lowest to highest; a Transfer stores an index into this.
@@ -830,7 +831,7 @@ class FileManager:
             self.verify = config.getboolean("transfers", "verify", fallback=False)
             self.compress = config.getboolean("transfers", "compress", fallback=True)
             theme = config.get("appearance", "theme", fallback="classic").strip().lower()
-            if theme in ("classic", "solarized", "dracula"):
+            if theme in TERMINAL_THEMES:
                 self.theme = theme
             else:
                 self.log(f"Unknown theme {theme!r}. Using Classic.")
@@ -1883,16 +1884,18 @@ def launch_options(description, gui=False):
                         help="connect directly to an already-running Tsunami server")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
-    adjacent = root / "client" / "tsunami"
-    local_server = root / "server" / "tsunamid"
+    # Built by make -f Makefile.tui. Programs of the same name elsewhere on the PATH may
+    # be the original Tsunami, whose protocol these do not speak, so they are not used.
+    adjacent = root / "bin" / "tsunami"
+    local_server = root / "bin" / "tsunamid"
     # Statically linked copies, when built (make -f Makefile.tui remote), run on servers with
     # an older Linux than this one, so they are the ones uploaded.
     static = root / "remote"
     server_binary = (args.server_binary or (static / "tsunamid" if (static / "tsunamid").is_file()
                                             else local_server)).resolve()
-    client = args.client or (str(adjacent) if adjacent.is_file() else shutil.which("tsunami"))
+    client = args.client or (str(adjacent) if adjacent.is_file() else None)
     if not client or not os.access(client, os.X_OK):
-        parser.error("Build the Tsunami client first or supply its path with --client")
+        parser.error("Build the transfer programs first (make -f Makefile.tui) or supply the client with --client")
     client_binary = (args.remote_client_binary or (static / "tsunami" if (static / "tsunami").is_file()
                                                    else Path(client))).resolve()
     config_dir = Path.home() / ".config" / "tsunami-ng"

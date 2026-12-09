@@ -1,33 +1,43 @@
-# Build the terminal file manager's client and server from the shipped C sources.
+# Build the transfer programs, tsunami (receiver) and tsunamid (sender), from the Rust
+# sources in engine/, and put them in bin/ where the file managers look for them.
+CARGO ?= cargo
+CARGOFLAGS ?= --release --locked
+engine_sources = engine/Cargo.toml engine/Cargo.lock $(wildcard engine/src/*.rs engine/src/bin/*.rs)
+
 .PHONY: tui
-tui: client/tsunami server/tsunamid
+tui: bin/tsunami bin/tsunamid
 
-CFLAGS ?= -O2
-tui_cppflags = -Iinclude -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
-tui_common = common/common.c common/error.c common/md5.c
-tui_client = $(addprefix client/,command.c config.c io.c main.c network.c protocol.c ring.c transcript.c)
-tui_server = $(addprefix server/,config.c io.c log.c main.c network.c protocol.c transcript.c)
-tui_headers = $(wildcard include/*.h)
+bin/tsunami: $(engine_sources)
+	$(CARGO) build $(CARGOFLAGS) --manifest-path engine/Cargo.toml
+	mkdir -p bin
+	install -m 755 engine/target/release/tsunami engine/target/release/tsunamid bin/
 
-client/tsunami: $(tui_client) $(tui_common) $(tui_headers) client/network_v4.c client/network_v6.c
-	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(tui_client) $(tui_common) $(LDLIBS)
-
-server/tsunamid: $(tui_server) $(tui_common) $(tui_headers)
-	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(tui_server) $(tui_common) $(LDLIBS)
+bin/tsunamid: bin/tsunami
 
 # Statically linked copies for the file managers to upload to servers. A server may run
 # an older Linux than the one these are built on, and a static program needs none of its
 # libraries. They only use numeric addresses, which static glibc resolves without NSS.
+remote_target ?= $(shell rustc -vV | sed -n 's/^host: //p')
+static_dir = engine/target/static/$(remote_target)/release
+
 .PHONY: remote
 remote: remote/tsunami remote/tsunamid
 
-remote/tsunami: $(tui_client) $(tui_common) $(tui_headers) client/network_v4.c client/network_v6.c
+remote/tsunami: $(engine_sources)
+	RUSTFLAGS="$(RUSTFLAGS) -C target-feature=+crt-static" $(CARGO) build $(CARGOFLAGS) \
+		--manifest-path engine/Cargo.toml --target $(remote_target) --target-dir engine/target/static
 	mkdir -p remote
-	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -static -pthread -o $@ $(tui_client) $(tui_common) $(LDLIBS)
+	install -m 755 $(static_dir)/tsunami $(static_dir)/tsunamid remote/
 
-remote/tsunamid: $(tui_server) $(tui_common) $(tui_headers)
-	mkdir -p remote
-	$(CC) $(CPPFLAGS) $(tui_cppflags) $(CFLAGS) $(LDFLAGS) -static -pthread -o $@ $(tui_server) $(tui_common) $(LDLIBS)
+remote/tsunamid: remote/tsunami
+
+.PHONY: test
+test:
+	$(CARGO) test --locked --manifest-path engine/Cargo.toml
+
+.PHONY: clean
+clean:
+	rm -rf bin remote engine/target
 
 # Install for packages: everything in one folder, laid out as in the source tree, with
 # the commands linked from bindir. Build the tui and remote targets first.
@@ -41,13 +51,12 @@ PYCOMPILE ?= 1     # Debian packages leave byte-compiling to dh_python3
 
 .PHONY: install
 install:
-	install -d $(DESTDIR)$(pkglibdir)/client $(DESTDIR)$(pkglibdir)/server $(DESTDIR)$(pkglibdir)/remote \
+	install -d $(DESTDIR)$(pkglibdir)/bin $(DESTDIR)$(pkglibdir)/remote \
 		$(DESTDIR)$(pkglibdir)/icons $(DESTDIR)$(bindir)
 	install -m 644 $(python_modules) $(DESTDIR)$(pkglibdir)/
 	install -m 755 tsunami-ng tsunami-ng-gui $(DESTDIR)$(pkglibdir)/
 	sed -i '1s|^#!.*|#!$(PYTHON)|' $(DESTDIR)$(pkglibdir)/tsunami-ng $(DESTDIR)$(pkglibdir)/tsunami-ng-gui
-	install -m 755 client/tsunami $(DESTDIR)$(pkglibdir)/client/tsunami
-	install -m 755 server/tsunamid $(DESTDIR)$(pkglibdir)/server/tsunamid
+	install -m 755 bin/tsunami bin/tsunamid $(DESTDIR)$(pkglibdir)/bin/
 	if [ -f remote/tsunami ]; then install -m 755 remote/tsunami remote/tsunamid $(DESTDIR)$(pkglibdir)/remote/; fi
 	install -m 644 icons/tsunami-ng.png $(DESTDIR)$(pkglibdir)/icons/
 	ln -sf $(pkglibdir)/tsunami-ng $(DESTDIR)$(bindir)/tsunami-ng
