@@ -1,0 +1,24 @@
+# Build the Linux packages, one job per distribution, with the same script as
+# local builds. Run it from the Actions tab, or push a tag such as v1.7.
+name: Packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fedora, debian, ubuntu, centos, rocky, opensuse, arch]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: packaging/build-packages.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsunami-ng-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/

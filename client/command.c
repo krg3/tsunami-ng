@@ -71,6 +71,10 @@
 #include <unistd.h>       /* for standard Unix system calls        */
 #include <ctype.h>        /* for toupper() etc                     */
 
+#ifdef __APPLE__
+#define fdatasync fsync   /* macOS has no fdatasync() */
+#endif
+
 #include <tsunami-client.h>
 
 //#define DEBUG_RETX xxx // enable to show retransmit debug infos
@@ -424,6 +428,9 @@ int command_get(command_t *command, ttp_session_t *session)
     xfer->received = (u_char *) calloc(xfer->block_count / 8 + 2, sizeof(u_char));
     if (xfer->received == NULL)
 	error("Could not allocate received-data bitfield");
+    xfer->written = (u_char *) calloc(xfer->block_count / 8 + 2, sizeof(u_char));
+    if (xfer->written == NULL)
+	error("Could not allocate written-data bitfield");
 
     /* allocate the ring buffer */
     xfer->ring_buffer = ring_create(session);
@@ -442,9 +449,18 @@ int command_get(command_t *command, ttp_session_t *session)
     rexmit->table_size = DEFAULT_TABLE_SIZE;
     rexmit->index_max  = 0;
 
-    /* we start by expecting block #1 */
-    xfer->next_block = 1;
-    xfer->gapless_to_block = 0;
+    /* we start by expecting block #1, or the first block not kept from an earlier attempt */
+    for (block = 1; block <= xfer->resume_blocks; ++block) {
+        xfer->received[block / 8] |= (1 << (block % 8));
+        xfer->written[block / 8]  |= (1 << (block % 8));
+    }
+    xfer->blocks_left     -= xfer->resume_blocks;
+    xfer->next_block       = xfer->resume_blocks + 1;
+    xfer->gapless_to_block = xfer->resume_blocks;
+    xfer->written_gapless  = xfer->resume_blocks;
+    gettimeofday(&xfer->saved_time, NULL);
+    if (xfer->resume_blocks && ttp_request_restart(session, xfer->resume_blocks) < 0)
+        goto abort;
 
    /*---------------------------
    * START TIMING
@@ -743,6 +759,7 @@ int command_get(command_t *command, ttp_session_t *session)
     ring_destroy(xfer->ring_buffer);
     if (rexmit->table != NULL)  { free(rexmit->table);   rexmit->table  = NULL; }
     if (xfer->received != NULL) { free(xfer->received);  xfer->received = NULL; }
+    if (xfer->written != NULL)  { free(xfer->written);   xfer->written  = NULL; }
     if (local_datagram != NULL) { free(local_datagram);  local_datagram = NULL; }
 
     /* update the target rate */
@@ -772,6 +789,7 @@ int command_get(command_t *command, ttp_session_t *session)
     if (rexmit->table  != NULL) { free(rexmit->table);   rexmit->table  = NULL; }
     if (xfer->received != NULL) { free(xfer->received);  xfer->received = NULL; }
     if (local_datagram != NULL) { free(local_datagram);  local_datagram = NULL; }    
+    /* the disk thread may still be using the written bitfield, so it is left to the exit */
     return -1;
 }
 
@@ -989,6 +1007,27 @@ void *disk_thread(void *arg)
 	if (status < 0) {
 	    warn("Block accept failed");
 	    return NULL;
+	}
+
+	/* For file managers, sync the file now and then and report how much of it, from the
+	 * start, is safely written: a later attempt can keep that much. */
+	if (session->parameter->file_manager) {
+	    ttp_transfer_t *xfer = &session->transfer;
+
+	    xfer->written[block_index / 8] |= (1 << (block_index % 8));
+	    while (xfer->written_gapless < xfer->block_count &&
+	           (xfer->written[(xfer->written_gapless + 1) / 8] & (1 << ((xfer->written_gapless + 1) % 8))))
+		xfer->written_gapless++;
+	    if (get_usec_since(&xfer->saved_time) >= SAVED_PERIOD) {
+		u_int64_t saved = (u_int64_t) xfer->written_gapless * session->parameter->block_size;
+
+		gettimeofday(&xfer->saved_time, NULL);
+		if (!fflush(xfer->file) && !fdatasync(fileno(xfer->file))) {
+		    fprintf(stderr, "%s %llu\n", SAVED_MARKER,
+		            (ull_t) (saved < xfer->file_size ? saved : xfer->file_size));
+		    fflush(stderr);
+		}
+	    }
 	}
 
 	/* pop the block */

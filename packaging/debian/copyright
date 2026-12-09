@@ -1,0 +1,8 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: tsunami-ng
+Source: https://github.com/krg3/tsunami-ng
+
+Files: *
+Copyright: 2002 The Trustees of Indiana University
+License: Indiana-University
+ See /usr/share/doc/tsunami-ng/LICENSE.txt for the full text.

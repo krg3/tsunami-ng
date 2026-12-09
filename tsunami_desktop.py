@@ -1,6 +1,8 @@
 """What the GTK and Qt desktop file managers share: choosing a toolkit, and the
 wording, colours and actions that do not depend on one."""
 from configparser import ConfigParser, Error as ConfigError
+from dataclasses import dataclass
+from datetime import datetime
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
@@ -93,8 +95,11 @@ VERIFIED_TEXT = {"Checking": "Checking…", "Verified": "✓ Verified", "Mismatc
 VERIFIED_COLOURS = {"Verified": "#2f9a5a", "Mismatch": "#d8473b"}
 
 QUEUE_COLUMNS = (("Direction", 90), ("File", 180), ("Destination", 230), ("Size", 85),
-                 ("Priority", 75), ("Status", 95), ("Progress", 75), ("Rate", 95), ("ETA", 70),
-                 ("Verified", 95))
+                 ("Priority", 75), ("Status", 95), ("Progress", 75), ("Rate", 95), ("ETA", 70))
+COMPLETED_COLUMNS = (("Direction", 90), ("File", 180), ("Destination", 230), ("Size", 85),
+                     ("Finished", 90), ("Time", 70), ("Average rate", 105), ("Verified", 95))
+FAILED_COLUMNS = (("Direction", 90), ("File", 180), ("Destination", 230), ("Size", 85),
+                  ("Status", 85), ("When", 90), ("Reason", 320))
 
 QUEUE_BUTTON = {
     "running": ("Stop queue", "media-playback-pause", "Let the current transfer finish, then wait"),
@@ -107,6 +112,51 @@ THEME_CHOICES = (("system", "Follow system"), ("light", "Light"), ("dark", "Dark
 TOOLKIT_CHOICES = (("auto", "Automatic"), ("gtk", "GTK"), ("qt", "Qt"))
 
 
+@dataclass(frozen=True)
+class JobList:
+    """One tab of transfers: which jobs it shows, in which columns, and how to order them."""
+    key: str
+    title: str
+    statuses: tuple
+    columns: tuple
+    row: object
+    tooltip: int            # column whose full text shows when hovering a row
+    newest_first: bool      # finished lists show the latest at the top
+    verified: int = -1      # column of the checksum result, shown only while checks are on
+
+    def jobs(self, queue):
+        jobs = [job for job in queue if job.status in self.statuses]
+        if self.newest_first:
+            jobs.reverse()  # the queue keeps order, so this keeps ties stable
+            jobs.sort(key=lambda job: -job.ended)
+        return jobs
+
+
+def when(timestamp):
+    moment = datetime.fromtimestamp(timestamp)
+    return moment.strftime("%H:%M:%S" if moment.date() == datetime.now().date() else "%Y-%m-%d %H:%M")
+
+
+def direction_name(job):
+    return "Download" if job.direction == "Get" else "Upload"
+
+
+def completed_row(job):
+    folder = job.entry.directory
+    return (direction_name(job), printable(job.name), printable(job.destination),
+            "Folder" if folder else file_size(job.entry.size), when(job.ended) if job.ended else "",
+            duration(job.elapsed) if job.elapsed is not None and not folder else "",
+            transfer_rate(job.average) if job.average and not folder else "",
+            VERIFIED_TEXT.get(job.verified, job.verified))
+
+
+def failed_row(job):
+    return (direction_name(job), printable(job.name), printable(job.destination),
+            "Folder" if job.entry.directory else file_size(job.entry.size), job.status,
+            when(job.ended) if job.ended else "",
+            printable(job.error) + (f" · {file_size(job.kept)} kept, Retry resumes" if job.kept else ""))
+
+
 def queue_row(job):
     active = job.status in ("Receiving", "Sending") and not job.entry.directory
     if active:
@@ -116,10 +166,17 @@ def queue_row(job):
         progress, rate, eta = "100%", transfer_rate(job.average), ""
     else:
         progress = rate = eta = ""
-    return ("Download" if job.direction == "Get" else "Upload", printable(job.name),
+    return (direction_name(job), printable(job.name),
             printable(job.destination), "Folder" if job.entry.directory else file_size(job.entry.size),
-            job.priority_name, job.status + (f" · {job.note}" if job.note else ""), progress, rate, eta,
-            VERIFIED_TEXT.get(job.verified, job.verified))
+            job.priority_name, job.status + (f" · {job.note}" if job.note else ""), progress, rate, eta)
+
+
+JOB_LISTS = (
+    JobList("queue", "Transfer queue", ("Queued", "Receiving", "Sending"), QUEUE_COLUMNS, queue_row, 2, False),
+    JobList("completed", "Completed", ("Done",), COMPLETED_COLUMNS, completed_row, 2, True,
+            verified=len(COMPLETED_COLUMNS) - 1),
+    JobList("failed", "Failed", ("Failed", "Cancelled"), FAILED_COLUMNS, failed_row, 6, True),
+)
 
 
 def status_text(manager, messages):
@@ -131,7 +188,12 @@ def status_text(manager, messages):
     if checking:
         parts.append(f"{checking} to verify")
     job = manager.active_transfer
-    if job is not None and not job.entry.directory:
+    streaming = [other for other in manager.queue if other.status in ("Receiving", "Sending")]
+    if manager.batch is not None and manager.batch.stream and streaming:
+        verb = "Receiving" if streaming[0].direction == "Get" else "Sending"
+        parts.append(f"{verb} {len(streaming)} small file{'s' * (len(streaming) != 1)} over SSH"
+                     + (f": {printable(streaming[0].name)}" if len(streaming) == 1 else ""))
+    elif job is not None and not job.entry.directory:
         verb = "Receiving" if job.direction == "Get" else "Sending"
         live = [f"{verb} {printable(job.name)}: "
                 + (job.note if job.note else f"{job.percent:.0f}% of {file_size(job.entry.size)}")]
@@ -145,8 +207,8 @@ def status_text(manager, messages):
     return "   ·   ".join(parts)
 
 
-def delete_prompt(entries, remote):
-    """(question, detail) for confirming a delete."""
+def delete_prompt(entries, remote, queued=0):
+    """(question, detail) for confirming a delete; queued is how many waiting transfers it cancels."""
     folders = any(entry.directory for entry in entries)
     if len(entries) == 1:
         kind = "folder" if folders else "file"
@@ -158,6 +220,9 @@ def delete_prompt(entries, remote):
               else f"It will be deleted permanently from {where}."]
     if folders:
         detail.append("Folders are deleted with everything inside them.")
+    if queued:
+        detail.append(f"{queued} queued transfer{'s' if queued != 1 else ''} of these items will be "
+                      "removed from the queue.")
     if len(entries) > 1:
         shown = [printable(entry.name) + ("/" if entry.directory else "") for entry in entries[:8]]
         if len(entries) > 8:
@@ -220,6 +285,21 @@ PALETTES = {
              "primary_text": "#ffffff", "disabled": "#2c3a43", "disabled_text": "#7f93a0",
              "selected": "#2a7d8a", "base": "#151b22", "alternate": "#1c242c", "button": "#27323d"},
 }
+
+
+def list_actions(manager, job_list, selected):
+    """(label, action, enabled) for a transfer list's menu. Priorities, for the queue, are
+    added by each front end."""
+    removable = [job for job in selected if job.status not in ("Receiving", "Sending")]
+    if job_list.key == "queue":
+        return [("Remove from queue", lambda: manager.remove_jobs(removable), bool(removable))]
+    remove = ("Remove from list", lambda: manager.remove_jobs(removable), bool(removable))
+    present = any(job.status in job_list.statuses for job in manager.queue)
+    if job_list.key == "completed":
+        return [remove, ("Clear completed", lambda: manager.clear_finished(job_list.statuses), present)]
+    retry = [job for job in selected if job.status in ("Failed", "Cancelled")]
+    return [("Retry", lambda: manager.retry(retry), bool(retry)), remove,
+            ("Clear failed", lambda: manager.clear_finished(job_list.statuses), present)]
 
 
 class DesktopFileManager(FileManager):

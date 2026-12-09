@@ -3,6 +3,7 @@
 import curses
 from dataclasses import dataclass
 import signal
+import time
 import unicodedata
 
 from tsunami_manager import FileManager, file_size, handle_termination, launch_options, printable
@@ -56,6 +57,46 @@ def fit(text, width, pad=False):
     return text[:end] + (" " * (width - cells) if pad else "")
 
 
+HELP = (
+    ("Moving around", None),
+    ("Up Down PgUp PgDn", "move the cursor; Home and End jump to the ends"),
+    ("Tab, Left, Right", "switch between the local and remote panes"),
+    ("Enter", "open the folder (.. goes up); on a remote file, download it"),
+    ("Ctrl+F", "filter the pane by name as you type; Enter keeps it, Esc clears it"),
+    (".", "show or hide hidden files"),
+    ("Marking", None),
+    ("Insert", "mark or unmark the file or folder, and move down"),
+    ("*", "invert the marks in the pane (only what a filter shows)"),
+    ("Transfers", None),
+    ("F5", "copy the marked items, or the current one, to the other pane"),
+    ("F3", "show the transfer queue; F7 shows the log"),
+    ("F8", "cancel the current transfer; Retry resumes it later"),
+    ("v", "check transfers with SHA-256 (on or off)"),
+    ("z", "compress large files when both sides can (on or off)"),
+    ("Connection and screen", None),
+    ("F2", "connect: pick a saved server (Enter connects, E edits, D deletes)"),
+    ("F6", "refresh both panes"),
+    ("F4", "next colour theme"),
+    ("F9", "menu bar; F10 or q quits"),
+    ("Esc", "close the queue or log, or clear the filter"),
+    ("? or F1", "this help"),
+    ("Mouse", None),
+    ("Click", "select; double-click opens a folder or transfers a file"),
+    ("Right-click", "mark or unmark"),
+    ("Wheel", "scroll the pane, queue or log"),
+    ("F keys, menus", "click them on the bottom and top rows"),
+    ("Shift+drag", "select text in most terminals"),
+    ("Good to know", None),
+    ("Small files", "under 8 MiB go many at a time through the SSH connection"),
+    ("Large files", "go by Tsunami over UDP; the server must accept UDP"),
+    ("Stopped files", "keep what arrived; retry or queue them again to resume"),
+    ("Settings", "~/.config/tsunami-ng/; saved servers in servers.json"),
+)
+
+# The menu bar's titles and the columns they start at, as render() draws them.
+MENU_TITLES = (("Left", 0), ("Files", 7), ("Commands", 15), ("Options", 26), ("Right", 36))
+
+
 def draw(window, row, col, text, width, style=0):
     if width <= 0:
         return
@@ -75,6 +116,11 @@ class TerminalManager(FileManager):
         self.focus = 0
         self.marks = [set(), set()]
         self.pane_paths = None
+        # Where render() last drew what can be clicked.
+        self.pane_areas = [(0, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0)]
+        self.key_areas, self.menu_areas, self.drawer_top = [], [], 0
+        self.last_click = (0.0, -1, -1)
+        self.filtering = None       # the side whose filter is being typed (Ctrl+F)
         super().__init__(*options)
 
     def log(self, message, details=""):
@@ -200,6 +246,17 @@ class TerminalManager(FileManager):
                  " Enter Connect   E Edit   D Delete   Esc Back".ljust(width), width, self.header_style)
             self.screen.refresh()
             key = self.screen.getch()
+            if key == curses.KEY_MOUSE:
+                # A click picks a server; a double click connects, as Enter does.
+                event = self.mouse()
+                if event is None or event[0] not in ("click", "double") or not 2 <= event[1] < 2 + count:
+                    continue
+                if start + event[1] - 2 >= len(names):
+                    continue
+                position = start + event[1] - 2
+                if event[0] == "click":
+                    continue
+                key = 10
             name = names[position]
             if key in (27, curses.KEY_F2, curses.KEY_F10):
                 return
@@ -259,13 +316,17 @@ class TerminalManager(FileManager):
         if self.drawer:
             return
         pane = self.pane()
-        marked = [entry for entry in pane.entries if entry.name in self.marks[self.focus]]
+        marked = [entry for entry in pane.all_entries if entry.name in self.marks[self.focus]]
         for entry in marked or [pane.current]:
             self.enqueue(bool(self.focus), entry)
+        # As in Midnight Commander, an operation on marked items clears the marks.
+        self.marks[self.focus].clear()
 
     def mark(self):
+        """Insert: mark or unmark the file or folder under the cursor, then move down."""
         pane = self.pane()
-        if self.drawer or not pane.current or pane.current.directory:
+        if self.drawer or not pane.current or pane.current.name == "..":
+            pane.move(1)
             return
         marks = self.marks[self.focus]
         name = pane.current.name
@@ -275,9 +336,134 @@ class TerminalManager(FileManager):
             marks.add(name)
         pane.move(1)
 
+    def invert_marks(self):
+        """*: mark everything unmarked in the pane and unmark the rest."""
+        if self.drawer:
+            return
+        # Only what the pane shows: marks hidden by a filter stay as they are.
+        names = {entry.name for entry in self.pane().entries if entry.name != ".."}
+        marks = self.marks[self.focus]
+        self.marks[self.focus] = (marks - names) | (names - marks)
+
+    def show_help(self):
+        """A window listing the keys, until Esc, ?, F1, q or a click closes it."""
+        top = 0
+        while True:
+            self.render()
+            height, width = self.screen.getmaxyx()
+            if height < 12 or width < 48:
+                return
+            box_width = min(width - 4, 84)
+            rows = min(height - 4, len(HELP))
+            left, row0 = (width - box_width) // 2, (height - rows - 2) // 2
+            top = max(0, min(top, len(HELP) - rows))
+            draw(self.screen, row0, left, " Help  ·  Esc closes  ·  arrows scroll ".center(box_width, " "),
+                 box_width, self.selection_style)
+            for row, (key, text) in enumerate(HELP[top:top + rows], row0 + 1):
+                if text is None:
+                    draw(self.screen, row, left, fit(f" {key}", box_width, pad=True), box_width,
+                         self.header_style | curses.A_BOLD)
+                else:
+                    draw(self.screen, row, left, fit(f"   {key:<18} {text}", box_width, pad=True), box_width,
+                         self.header_style)
+            more = " ↓ more " if top + rows < len(HELP) else ""
+            draw(self.screen, row0 + rows + 1, left, more.rjust(box_width), box_width, self.selection_style)
+            self.screen.refresh()
+            key = self.screen.getch()
+            if key == -1:
+                self.poll_tasks()
+                continue
+            if key == curses.KEY_MOUSE:
+                event = self.mouse()
+                if event and event[0] in ("up", "down"):
+                    top += -3 if event[0] == "up" else 3
+                elif event:
+                    return
+                continue
+            if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE,
+                       curses.KEY_HOME, curses.KEY_END):
+                top += {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -rows,
+                        curses.KEY_NPAGE: rows, curses.KEY_HOME: -len(HELP), curses.KEY_END: len(HELP)}[key]
+            elif key in (27, ord("?"), ord("q"), curses.KEY_F1, 10, 13, curses.KEY_ENTER):
+                return
+
     def toggle_drawer(self, name):
         self.drawer = None if self.drawer == name else name
         self.log_offset = self.queue_offset = 0
+
+    DOUBLE_CLICK = 0.4      # seconds between two clicks on the same row that make a double click
+
+    def mouse(self):
+        """The mouse event behind a KEY_MOUSE: (kind, row, column), kind being click, double,
+        right, up or down (the wheel); None for anything else. Double clicks are timed here,
+        since ncurses' own detection holds back every single click while it waits."""
+        try:
+            _, column, row, _, state = curses.getmouse()
+        except curses.error:
+            return None
+        if state & curses.BUTTON1_PRESSED:
+            now = time.monotonic()
+            last_time, last_row, last_column = self.last_click
+            if now - last_time <= self.DOUBLE_CLICK and row == last_row and abs(column - last_column) <= 2:
+                self.last_click = (0.0, -1, -1)
+                return "double", row, column
+            self.last_click = (now, row, column)
+            return "click", row, column
+        if state & curses.BUTTON3_PRESSED:
+            return "right", row, column
+        if state & curses.BUTTON4_PRESSED:
+            return "up", row, column
+        if state & getattr(curses, "BUTTON5_PRESSED", 0x200000):
+            return "down", row, column
+        return None
+
+    def pane_hit(self, row, column):
+        """(side, entry index or None) for a screen position inside a file pane, else None."""
+        for side, (col, width, first, count, offset, length) in enumerate(self.pane_areas):
+            if col <= column < col + width and first - 2 <= row < first + count:
+                index = offset + row - first
+                return side, index if row >= first and index < length else None
+        return None
+
+    def click(self, kind, row, column):
+        """Act on a mouse event in the main screen; returns a key to handle as typed, or None."""
+        height, _ = self.screen.getmaxyx()
+        if row == height - 1:
+            if kind in ("click", "double"):
+                return next((key for start, end, key in self.key_areas if start <= column < end), None)
+            return None
+        if row == 0 and kind in ("click", "double"):
+            choice = next((index for index, (start, end) in enumerate(self.menu_areas) if start <= column < end), None)
+            return None if choice is None else self.menu(choice)
+        if self.drawer and row >= self.drawer_top:
+            if kind in ("up", "down"):
+                return curses.KEY_UP if kind == "up" else curses.KEY_DOWN
+            if row == self.drawer_top and kind == "click":
+                self.drawer = None
+            return None
+        hit = self.pane_hit(row, column)
+        if hit is None:
+            return None
+        side, index = hit
+        self.drawer = None
+        self.focus = side
+        pane = self.remote if side else self.local
+        if kind in ("up", "down"):
+            pane.move(-3 if kind == "up" else 3)
+            return None
+        if index is None:
+            return None
+        pane.selected = index
+        entry = pane.current
+        if kind == "right":
+            self.mark()
+        elif kind == "double" and entry is not None:
+            # A folder opens; a file is queued: uploaded from the left, downloaded from the right.
+            if entry.directory:
+                self.open_directory(bool(side), entry)
+            else:
+                self.enqueue(bool(side), entry)
+        return None
 
     def draw_files(self, pane, path, col, width, edge, side):
         focused = self.focus == side and not self.drawer
@@ -298,26 +484,43 @@ class TerminalManager(FileManager):
         count = edge - 4
         pane.offset = min(pane.offset, pane.selected)
         pane.offset = max(pane.offset, pane.selected - count + 1)
+        self.pane_areas[side] = (col, width, 3, count, pane.offset, len(pane.entries))
         marked = self.marks[side]
         for row, entry in enumerate(pane.entries[pane.offset:pane.offset + count], 3):
             selected = row - 3 + pane.offset == pane.selected
-            style = self.directory_style if entry.directory else curses.A_NORMAL
+            # Colour pairs are numbers, so OR-ing two of them names a third: replace, never combine.
+            style = self.selection_style if selected and focused else (
+                self.directory_style if entry.directory else curses.A_NORMAL)
             if entry.name in marked:
                 style |= curses.A_BOLD
-            if selected and focused:
-                style |= self.selection_style
-            prefix = "/" if entry.directory else ("*" if entry.name in marked else " ")
+            prefix = ("*" if entry.name in marked else " ") + ("/" if entry.directory else " ")
             size = "<DIR>" if entry.directory else file_size(entry.size)
-            draw(screen, row, col + 1, fit(f"{prefix} {entry.name}", width - 13, pad=True),
+            draw(screen, row, col + 1, fit(f"{prefix}{entry.name}", width - 13, pad=True),
                  width - 13, style)
             draw(screen, row, col + width - 12, size.rjust(11), 11, style)
         current = pane.current
         if marked:
-            summary = f" {len(marked)} marked "
+            chosen = [entry for entry in pane.all_entries if entry.name in marked]
+            files = [entry for entry in chosen if not entry.directory]
+            folders = len(chosen) - len(files)
+            parts = [f"{len(files)} file{'s' * (len(files) != 1)} ({file_size(sum(entry.size for entry in files))})"
+                     if files else "", f"{folders} folder{'s' * (folders != 1)}" if folders else ""]
+            summary = f" {len(chosen)} marked: {', '.join(part for part in parts if part)} "
         elif current:
             summary = f" {current.name} " if current.directory else f" {current.name}  {file_size(current.size)} "
         else:
             summary = " Empty " if side == 0 else ""
+        if pane.filter or self.filtering == side:
+            shown = f"{len(pane.entries)} of {len(pane.all_entries) - any(e.name == '..' for e in pane.all_entries)}"
+            if self.filtering == side:
+                hint = "  Enter keeps  Esc clears"
+                text = f" Filter: {pane.filter}_ "
+                summary = fit(text + f" {shown}{hint} ", width - 4)
+                draw(screen, edge - 1, col + 2, summary, width - 4, self.header_style)
+                if not pane.entries:
+                    draw(screen, 3, col + 2, "No matches", width - 4)
+                return
+            summary = fit(f" Filter: {pane.filter}  {shown}  ·{summary}", width - 4)
         draw(screen, edge - 1, col + 2, summary, width - 4)
 
     def draw_drawer(self, top, rows, width):
@@ -354,15 +557,20 @@ class TerminalManager(FileManager):
             for side, path in enumerate(paths):
                 if path != self.pane_paths[side]:
                     self.marks[side].clear()
+                    (self.remote if side else self.local).set_filter("")
+                    if self.filtering == side:
+                        self.filtering = None
         self.pane_paths = paths
         for side, pane in enumerate((self.local, self.remote)):
             if self.marks[side]:
-                self.marks[side].intersection_update(entry.name for entry in pane.entries)
+                self.marks[side].intersection_update(entry.name for entry in pane.all_entries)
         split = width // 2
         drawer_rows = max(3, height // 3) if self.drawer else 0
         edge = height - 3 - drawer_rows
         draw(self.screen, 0, 0, " Left   Files   Commands   Options   Right ".ljust(width),
              width, self.header_style)
+        self.menu_areas = [(start, start + len(title) + 2) for title, start in MENU_TITLES]
+        self.drawer_top = edge + 1
         self.draw_files(self.local, str(self.local_dir), 0, split, edge, 0)
         self.draw_files(self.remote, self.remote_status, split, width - split, edge, 1)
         if self.drawer:
@@ -374,31 +582,35 @@ class TerminalManager(FileManager):
             if latest:
                 status += f"   ·   {latest}"
             draw(self.screen, height - 2, 0, status, width)
-        keys = ((2, "Connect"), (3, "Queue"), (4, "Theme"), (5, "Copy"), (6, "Refresh"),
+        keys = ((1, "Help"), (2, "Connect"), (3, "Queue"), (4, "Theme"), (5, "Copy"), (6, "Refresh"),
                 (7, "Log"), (8, "Cancel"), (9, "Menu"), (10, "Quit"))
         if width < 76:
-            keys = tuple(item for item in keys if item[0] in (2, 5, 7, 9, 10))
+            keys = tuple(item for item in keys if item[0] in (1, 2, 5, 7, 9, 10))
+        self.key_areas = []
         for index, (number, label) in enumerate(keys):
             col = index * width // len(keys)
             size = (index + 1) * width // len(keys) - col
+            self.key_areas.append((col, col + size, getattr(curses, f"KEY_F{number}")))
             number = str(number)
             draw(self.screen, height - 1, col, number, len(number), curses.A_BOLD)
             draw(self.screen, height - 1, col + len(number), label.ljust(size - len(number)),
                  size - len(number), self.header_style)
         self.screen.refresh()
 
-    def menu(self):
+    def menu(self, choice=0):
         menus = (
             (("Left", 0), (("Focus local", curses.KEY_LEFT), ("Refresh", curses.KEY_F6))),
-            (("Files", 8), (("Open", 10), ("Mark file", curses.KEY_IC), ("Copy", curses.KEY_F5))),
+            (("Files", 8), (("Open", 10), ("Mark / unmark", curses.KEY_IC),
+                       ("Invert marks", ord("*")),
+                       ("Filter", 6), ("Copy", curses.KEY_F5))),
             (("Commands", 16), (("Connect", curses.KEY_F2), ("Transfer queue", curses.KEY_F3),
                                 ("Transfer log", curses.KEY_F7), ("Cancel operation", curses.KEY_F8),
-                                ("Quit", curses.KEY_F10))),
+                                ("Help", curses.KEY_F1), ("Quit", curses.KEY_F10))),
             (("Options", 27), (("Cycle theme", curses.KEY_F4), ("Toggle hidden", ord(".")),
                                ("Verify transfers", ord("v")), ("Compression", ord("z")))),
             (("Right", 37), (("Focus remote", curses.KEY_RIGHT), ("Refresh", curses.KEY_F6))),
         )
-        choice, item = 0, 0
+        item = 0
         while True:
             self.poll_tasks()
             self.render()
@@ -413,6 +625,22 @@ class TerminalManager(FileManager):
                 draw(self.screen, index + 1, col, f" {name}".ljust(20), 20, style)
             self.screen.refresh()
             key = self.screen.getch()
+            if key == curses.KEY_MOUSE:
+                event = self.mouse()
+                if event is None or event[0] not in ("click", "double"):
+                    continue
+                _, row, column = event
+                if row == 0:
+                    picked = next((index for index, (start, end) in enumerate(self.menu_areas)
+                                   if start <= column < end), None)
+                    if picked is None or picked == choice:
+                        return -1   # a second click on the open menu's title closes it
+                    choice, item = picked, 0
+                elif 1 <= row <= len(actions) and col <= column < col + 20:
+                    return actions[row - 1][1]
+                else:
+                    return -1       # a click outside the menu closes it
+                continue
             if key in (27, curses.KEY_F9):
                 return -1
             if key == curses.KEY_F10:
@@ -433,17 +661,67 @@ class TerminalManager(FileManager):
         self.apply_theme()
         self.screen.keypad(True)
         self.screen.timeout(120)
+        try:
+            curses.set_escdelay(25)     # Esc closes things at once, not after a second
+        except AttributeError:
+            pass
+        # Presses only, reported straight away: asking for clicks too would report each
+        # click twice, and double clicks are timed in mouse().
+        curses.mouseinterval(0)
+        curses.mousemask(curses.BUTTON1_PRESSED | curses.BUTTON3_PRESSED | curses.BUTTON4_PRESSED
+                         | getattr(curses, "BUTTON5_PRESSED", 0))
         self.start()
         try:
             self.event_loop()
         finally:
             self.close()
 
+    def read_key(self):
+        """The next key as getch() gives it. While a filter is typed, characters are read
+        whole, so any letter can be typed, and they go to the filter."""
+        if self.filtering is None:
+            return self.screen.getch()
+        try:
+            key = self.screen.get_wch()
+        except curses.error:
+            return -1
+        if isinstance(key, int):
+            return key
+        if key.isprintable():
+            pane = self.remote if self.filtering else self.local
+            pane.set_filter(pane.filter + key)
+            return None
+        return ord(key)
+
+    def filter_key(self, key):
+        """Keys with a special meaning while a filter is typed; True if handled."""
+        pane = self.remote if self.filtering else self.local
+        if key in (curses.KEY_BACKSPACE, 127, 8):
+            pane.set_filter(pane.filter[:-1])
+        elif key == 27:
+            pane.set_filter("")
+            self.filtering = None
+        elif key in (10, 13, curses.KEY_ENTER, 6):
+            self.filtering = None   # keep the narrowed list to work with
+        elif key in (9, curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT):
+            self.filtering = None
+            return False
+        else:
+            return False
+        return True
+
     def event_loop(self):
         while True:
             self.poll_tasks()
             self.render()
-            key = self.screen.getch()
+            key = self.read_key()
+            if key is None or (self.filtering is not None and self.filter_key(key)):
+                continue
+            if key == curses.KEY_MOUSE:
+                event = self.mouse()
+                key = self.click(*event) if event else None
+                if key is None:
+                    continue
             if key == curses.KEY_F9:
                 key = self.menu()
             if key in (curses.KEY_F10, ord("q")):
@@ -469,7 +747,14 @@ class TerminalManager(FileManager):
             elif key == curses.KEY_IC:
                 self.mark()
             elif key == 27:
-                self.drawer = None
+                if self.drawer:
+                    self.drawer = None
+                else:
+                    self.pane().set_filter("")
+            elif key in (ord("?"), curses.KEY_F1):
+                self.show_help()
+            elif key == 6 and not self.drawer:     # Ctrl+F narrows the pane to matching names
+                self.filtering = self.focus
             elif key == curses.KEY_F2 and self.screen.getmaxyx()[0] >= 3:
                 self.connect()
             elif key == curses.KEY_F3:
@@ -484,6 +769,8 @@ class TerminalManager(FileManager):
                 self.toggle_drawer("Log")
             elif key == curses.KEY_F8:
                 self.cancel_operation()
+            elif key == ord("*"):
+                self.invert_marks()
             elif key == ord("."):
                 self.toggle_hidden()
             elif key in (ord("v"), ord("V")):

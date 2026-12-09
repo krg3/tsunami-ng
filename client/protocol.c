@@ -62,11 +62,13 @@
  *========================================================================*/
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>        /* for getaddrinfo()                     */
 #include <stdlib.h>       /* for *alloc() and free()               */
 #include <sys/select.h>   /* for select()                          */
 #include <string.h>       /* for standard string routines          */
 #include <sys/socket.h>   /* for the BSD socket library            */
+#include <sys/stat.h>     /* for fstat()                           */
 #include <sys/time.h>     /* for gettimeofday()                    */
 #include <time.h>         /* for time()                            */
 #include <unistd.h>       /* for standard Unix system calls        */
@@ -220,6 +222,37 @@ int ttp_open_transfer(ttp_session_t *session, const char *remote_filename, const
     /* we start out with every block yet to transfer */
     xfer->blocks_left = xfer->block_count;
 
+    /* File managers name a partial file of their own: it is never a link, and it is kept
+     * from an earlier attempt when the same file is asked for again. */
+    if (param->file_manager) {
+        int         fd = -1;
+        struct stat info;
+
+        if (param->resume_bytes >= param->block_size && param->resume_size == xfer->file_size &&
+            xfer->block_count > 1) {
+            fd = open(xfer->local_filename, O_WRONLY | O_NOFOLLOW);
+            if (fd >= 0 && (fstat(fd, &info) || !S_ISREG(info.st_mode) ||
+                            (u_int64_t) info.st_size < param->resume_bytes)) {
+                close(fd);
+                fd = -1;
+            }
+            if (fd >= 0) {
+                xfer->resume_blocks = (u_int32_t) min(param->resume_bytes / param->block_size,
+                                                      (u_int64_t) xfer->block_count - 1);
+                fprintf(stderr, "%s %llu\n", RESUMED_MARKER,
+                        (ull_t) xfer->resume_blocks * param->block_size);
+            }
+        }
+        if (fd < 0)
+            fd = open(xfer->local_filename, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
+        if (fd < 0 || !(xfer->file = fdopen(fd, "wb"))) {
+            if (fd >= 0)
+                close(fd);
+            sprintf(g_error, "Could not open %s for writing: %s", xfer->local_filename, strerror(errno));
+            return warn(g_error);
+        }
+    } else {
+
     /* try to open the local file for writing */
     if (!access(xfer->local_filename, F_OK))
         printf("Warning: overwriting existing file '%s'\n", local_filename);     
@@ -236,6 +269,7 @@ int ttp_open_transfer(ttp_session_t *session, const char *remote_filename, const
         if(xfer->file == NULL) {
            return warn("Could not open local file for writing");
         }
+    }
     }
 
     #ifdef VSIB_REALTIME
@@ -259,6 +293,24 @@ int ttp_open_transfer(ttp_session_t *session, const char *remote_filename, const
 	xscript_open(session);
 
     /* indicate success */
+    return 0;
+}
+
+
+/*------------------------------------------------------------------------
+ * int ttp_request_restart(ttp_session_t *session, u_int32_t block);
+ *
+ * Asks the server to carry on sending after the given block, as when the
+ * blocks before it were kept from an earlier attempt.
+ *------------------------------------------------------------------------*/
+int ttp_request_restart(ttp_session_t *session, u_int32_t block)
+{
+    retransmission_t request = { 0, 0, 0 };
+
+    request.request_type = htons(REQUEST_RESTART);
+    request.block        = htonl(block);
+    if (fwrite(&request, sizeof(request), 1, session->server) < 1 || fflush(session->server))
+        return warn("Could not ask the server to skip the blocks already here");
     return 0;
 }
 

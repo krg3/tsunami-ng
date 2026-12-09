@@ -18,6 +18,7 @@ import time
 
 from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
 from tsunami_sftp import list_directory, walk_directory
+from tsunami_stream import CHECK_TAR
 
 WORK_MARKER = b"TSUNAMI-NG-WORK "
 
@@ -150,6 +151,7 @@ class RemoteSession:
         self.control = str(Path(self.temp.name) / "control")
         self.binaries = set()
         self.tools = None       # compression tools the server has, once asked
+        self.tar = None         # whether the server has tar for small-file streams, once asked
 
     def authenticate(self, cancel=None, askpass=None):
         command = ["ssh", *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
@@ -244,6 +246,34 @@ class RemoteSession:
         if len(digests) != len(safe):
             raise RuntimeError("The server answered with the wrong number of checksums")
         return [None if digest == "-" else digest.lower() for digest in digests]
+
+    SAMPLE_SCRIPT = r"""
+        if command -v sha256sum >/dev/null 2>&1; then sumin() { sha256sum -b; }
+        elif command -v shasum >/dev/null 2>&1; then sumin() { shasum -a 256 -b; }
+        elif command -v openssl >/dev/null 2>&1; then sumin() { openssl dgst -sha256 -r; }
+        else exit 3
+        fi
+        path=%s
+        [ -f "$path" ] || exit 4
+        for block in %s; do
+            digest=$(dd if="$path" bs=65536 skip="$block" count=%d 2>/dev/null | sumin) || exit 5
+            printf '%%.64s\n' "$digest"
+        done
+    """
+
+    def samples(self, path, offsets, length, cancel):
+        """SHA-256 of length bytes at each offset (multiples of 64 KiB) of a remote file, or
+        None if they cannot be read."""
+        script = self.SAMPLE_SCRIPT % (shlex.quote(str(path)), " ".join(str(offset // 65536) for offset in offsets),
+                                       length // 65536)
+        try:
+            output, _ = run_client(self.ssh(script), cancel, timeout=60)
+        except RuntimeError:
+            if cancel.is_set():
+                raise
+            return None
+        digests = os.fsdecode(output).split()
+        return digests if len(digests) == len(offsets) else None
 
     def provision(self, name, binary, cancel):
         if name in self.binaries:
@@ -508,6 +538,13 @@ class RemoteSession:
             yield port
         finally:
             run_client([*args, "cancel", "-R", route.format(port), *target], Event(), timeout=5)
+
+    def can_stream(self, cancel):
+        """Whether the server has tar, for sending small files many to a stream; asked once per session."""
+        if self.tar is None:
+            output, _ = run_client(self.ssh(CHECK_TAR), cancel, timeout=15)
+            self.tar = b"yes" in output
+        return self.tar
 
     def compression_tools(self, cancel):
         """The compression tools the server has, asked once per session."""

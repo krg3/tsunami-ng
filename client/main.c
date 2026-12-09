@@ -102,28 +102,11 @@ static int read_field(char *buffer, size_t size)
 }
 
 
-/* The staging folder and file of the upload being received, removed if it fails,
- * the client exits or a signal stops it, so no partial file is left behind. */
-static char stage_dir[4200], stage_file[4220];
-
-static void remove_stage(void)
-{
-    if (stage_file[0])
-        unlink(stage_file);
-    if (stage_dir[0])
-        rmdir(stage_dir);
-    stage_file[0] = stage_dir[0] = '\0';
-}
-
-static void stage_signal(int signo)
-{
-    if (stage_file[0])
-        unlink(stage_file);
-    if (stage_dir[0])
-        rmdir(stage_dir);
-    signal(signo, SIG_DFL);
-    raise(signo);
-}
+/* For uploads, the partial file of the upload being received sits beside its
+ * destination under a name derived from it, so a later attempt finds it and keeps
+ * what was saved. It is left in place when a transfer fails or is stopped; the file
+ * manager removes it when the file is no longer wanted. */
+static char stage_file[4220];
 
 /* Make the folders leading to path, like mkdir -p on its parent. */
 static int make_parents(char *path)
@@ -144,12 +127,23 @@ static int make_parents(char *path)
     return 0;
 }
 
-/* For uploads: refuse an existing destination, then make a staging folder beside it
- * so the finished file can be linked into place in one step. */
+/* The partial file name for a destination: ".NAME.tsunami-ng-part" beside it. */
+static int partial_name(const char *destination, char *partial, size_t size)
+{
+    const char *slash = strrchr(destination, '/');
+    const char *name  = slash ? slash + 1 : destination;
+    int         length = (int) (name - destination);
+
+    if (!*name || snprintf(partial, size, "%.*s.%s.tsunami-ng-part", length, destination, name) >= (int) size)
+        return -1;
+    return 0;
+}
+
+/* For uploads: refuse an existing destination, create missing folders, and name the
+ * partial file beside it, so the finished file can be linked into place in one step. */
 static int prepare_stage(const char *destination)
 {
     char        parent[4096];
-    char       *slash;
     struct stat info;
 
     if (!lstat(destination, &info)) {
@@ -163,18 +157,10 @@ static int prepare_stage(const char *destination)
     snprintf(parent, sizeof(parent), "%s", destination);
     if (make_parents(parent))
         return -1;
-    slash = strrchr(parent, '/');
-    if (slash)
-        slash[1] = '\0';
-    else
-        parent[0] = '\0';
-    snprintf(stage_dir, sizeof(stage_dir), "%s.tsunami-ng.XXXXXX", parent);
-    if (!mkdtemp(stage_dir)) {
-        fprintf(stderr, "Could not create a staging folder beside %s: %s\n", destination, strerror(errno));
-        stage_dir[0] = '\0';
+    if (partial_name(destination, stage_file, sizeof(stage_file))) {
+        fprintf(stderr, "Destination name is too long: %s\n", destination);
         return -1;
     }
-    snprintf(stage_file, sizeof(stage_file), "%s/download", stage_dir);
     return 0;
 }
 
@@ -184,7 +170,7 @@ static int install_stage(ttp_session_t *session, const char *destination)
     struct stat info;
     int         result = -1;
 
-    if (stat(stage_file, &info))
+    if (lstat(stage_file, &info))
         fprintf(stderr, "Received file is missing: %s\n", strerror(errno));
     else if ((u_int64_t) info.st_size != session->transfer.file_size)
         fprintf(stderr, "Received size differs from the size the sender reported\n");
@@ -192,35 +178,42 @@ static int install_stage(ttp_session_t *session, const char *destination)
         fprintf(stderr, "Could not move the file into place at %s: %s\n", destination, strerror(errno));
     else
         result = 0;
-    remove_stage();
+    if (result == 0 || errno == EEXIST)
+        unlink(stage_file);
     return result;
 }
 
-/* Batch transfers for file managers: after connecting once, read pairs of
- * NUL-terminated remote and local filenames from stdin and fetch each over the
- * same session, so the connection setup is paid once rather than per file.
- * Each file is reported on stderr as BATCH_MARKER START, DONE or FAILED with
- * its number (counting from 0). The session may be unusable after a failed
- * transfer, so FAILED ends the batch. REFUSED fails only its own file: a
- * destination refused before anything is requested, or one that could not be
- * put in place after it arrived.
+/* "BYTES:SIZE" asks to keep BYTES of the partial file from an earlier attempt at a
+ * file of SIZE bytes; empty asks for a fresh start. */
+static void parse_resume(const char *text, ttp_parameter_t *parameter)
+{
+    unsigned long long bytes = 0, size = 0;
+
+    parameter->resume_bytes = parameter->resume_size = 0;
+    if (*text && sscanf(text, "%llu:%llu", &bytes, &size) == 2 && bytes <= size) {
+        parameter->resume_bytes = bytes;
+        parameter->resume_size  = size;
+    }
+}
+
+/* Batch transfers for file managers: after connecting once, read triples of
+ * NUL-terminated fields from stdin (remote filename, local filename, and a resume
+ * request, see parse_resume) and fetch each over the same session, so the connection
+ * setup is paid once rather than per file. Each file is reported on stderr as
+ * BATCH_MARKER START, DONE or FAILED with its number (counting from 0). The session
+ * may be unusable after a failed transfer, so FAILED ends the batch. REFUSED fails
+ * only its own file: a destination refused before anything is requested, or one
+ * that could not be put in place after it arrived.
  *
- * With install (uploads, run on the receiving side), each local name is the final
- * destination: it must not exist, missing folders are created, and the file is
- * received into a staging folder beside it and linked into place when complete. */
+ * The local file is written in place, never through a link. With install (uploads,
+ * run on the receiving side), each local name is the final destination instead: it
+ * must not exist, missing folders are created, and the file is received into a
+ * partial file beside it and linked into place when complete. */
 static int run_batch(ttp_session_t *session, int install)
 {
-    char         remote[1024], local[4096];
+    char         remote[1024], local[4096], resume[64];
     unsigned int index = 0;
     int          length;
-
-    if (install) {
-        atexit(remove_stage);
-        signal(SIGTERM, stage_signal);
-        signal(SIGHUP, stage_signal);
-        signal(SIGINT, stage_signal);
-        signal(SIGPIPE, stage_signal);
-    }
 
     /* Keep the per-file statistics in order with the markers. */
     fflush(stdout);
@@ -229,11 +222,13 @@ static int run_batch(ttp_session_t *session, int install)
     setvbuf(stdout, NULL, _IOLBF, 0);
     while ((length = read_field(remote, sizeof(remote))) >= 0) {
         command_t get = {3, {"get", remote, local}};
-        if (read_field(local, sizeof(local)) <= 0 || length == 0 || strpbrk(remote, "\r\n") ||
+        if (read_field(local, sizeof(local)) <= 0 || read_field(resume, sizeof(resume)) < 0 ||
+            length == 0 || strpbrk(remote, "\r\n") ||
             !strcmp(remote, "*") || !strcmp(remote, TS_DIRLIST_HACK_CMD)) {
             fprintf(stderr, "%s FAILED %u\n", BATCH_MARKER, index);
             return -1;
         }
+        parse_resume(resume, session->parameter);
         fprintf(stderr, "%s START %u\n", BATCH_MARKER, index);
         if (install && prepare_stage(local)) {
             fprintf(stderr, "%s REFUSED %u\n", BATCH_MARKER, index++);
@@ -242,7 +237,6 @@ static int run_batch(ttp_session_t *session, int install)
         if (install)
             get.text[2] = stage_file;
         if (command_get(&get, session) != 0) {
-            remove_stage();
             fprintf(stderr, "%s FAILED %u\n", BATCH_MARKER, index);
             return -1;
         }

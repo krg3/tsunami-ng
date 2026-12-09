@@ -6,9 +6,9 @@ import signal
 import sys
 
 from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
-                             QUEUE_BUTTON, QUEUE_COLUMNS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
+                             QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
-                             delete_prompt, describe_bookmark, qt_binding, queue_row, site_draft, status_text)
+                             delete_prompt, describe_bookmark, list_actions, qt_binding, site_draft, status_text)
 from tsunami_manager import PRIORITIES, file_size, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
@@ -387,6 +387,7 @@ class SitePane(W.QWidget):
             self.files.clearSelection()
         menu = W.QMenu(self)
         for entry in (("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.isEnabled()),
+                      ("Download now" if self.remote else "Upload now", self.copy_now, self.transfer.isEnabled()),
                       ("Rename…", self.rename, self.renamable() is not None),
                       ("Delete…", self.delete, bool(self.deletable())),
                       None,
@@ -408,7 +409,8 @@ class SitePane(W.QWidget):
 
     def delete(self):
         entries = self.deletable()
-        if entries and confirm(self.window(), *delete_prompt(entries, self.remote)):
+        if entries and confirm(self.window(), *delete_prompt(
+                entries, self.remote, self.manager.waiting_to_delete(self.remote, entries))):
             self.manager.delete(self.remote, entries)
 
     def make_directory(self):
@@ -422,6 +424,10 @@ class SitePane(W.QWidget):
         for entry in self.selected():
             if entry.name != "..":
                 self.manager.enqueue(self.remote, entry)
+
+    def copy_now(self):
+        """Queue the selection ahead of everything else and start the queue if it is stopped."""
+        self.manager.transfer_now(self.remote, self.selected())
 
 
 class SiteEntry(W.QTreeWidgetItem):
@@ -907,18 +913,68 @@ class SiteManager(W.QDialog):
 
 
 class QueueItem(W.QTreeWidgetItem):
-    def __init__(self, values, job):
+    def __init__(self, values, job, verified):
         super().__init__(list(values))
-        self.job = job
+        self.job, self.verified = job, verified
         self.show_verified()
 
     def show_verified(self):
-        column = len(QUEUE_COLUMNS) - 1
+        if self.verified < 0:
+            return
         colour = VERIFIED_COLOURS.get(self.job.verified)
-        self.setForeground(column, QtGui.QBrush(QtGui.QColor(colour)) if colour else QtGui.QBrush())
-        font = self.font(column)
+        self.setForeground(self.verified, QtGui.QBrush(QtGui.QColor(colour)) if colour else QtGui.QBrush())
+        font = self.font(self.verified)
         font.setBold(self.job.verified == "Mismatch")
-        self.setFont(column, font)
+        self.setFont(self.verified, font)
+
+
+class JobView:
+    """One tab of transfers."""
+
+    def __init__(self, manager, spec):
+        self.manager, self.spec = manager, spec
+        self.view = tree([title for title, _ in spec.columns])
+        for index, (_title, width) in enumerate(spec.columns):
+            self.view.setColumnWidth(index, width)
+        self.view.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(lambda position: manager.job_menu(self, position))
+        self.items, self.rows, self.identities = [], None, None
+
+    def selected(self):
+        return [item.job for item in self.view.selectedItems()]
+
+    def show_verified_column(self, visible):
+        if self.spec.verified >= 0:
+            self.view.setColumnHidden(self.spec.verified, not visible)
+
+    def update(self, queue):
+        """Show this tab's jobs; returns how many there are."""
+        jobs = self.spec.jobs(queue)
+        rows = tuple(self.spec.row(job) for job in jobs)
+        identities = [id(job) for job in jobs]
+        tip = self.spec.tooltip
+        if identities == self.identities:
+            # Same jobs in the same order: update only the rows that changed, such as progress.
+            for item, new, old in zip(self.items, rows, self.rows):
+                if new != old:
+                    for column, (value, previous) in enumerate(zip(new, old)):
+                        if value != previous:
+                            item.setText(column, value)
+                    item.setToolTip(tip, new[tip])
+                    item.show_verified()
+            self.rows = rows
+        elif rows != self.rows or identities != self.identities:
+            # Rebuilding the rows drops the selection, so restore it by job.
+            selected = {id(job) for job in self.selected()}
+            self.view.clear()
+            self.items = [QueueItem(row, job, self.spec.verified) for row, job in zip(rows, jobs)]
+            self.view.addTopLevelItems(self.items)
+            for item in self.items:
+                item.setToolTip(tip, item.text(tip))
+                item.setSelected(id(item.job) in selected)
+            self.rows, self.identities = rows, identities
+        return len(jobs)
 
 
 class Window(W.QMainWindow):
@@ -942,10 +998,9 @@ class DesktopManager(DesktopFileManager):
         self.app = app
         self.themes = Themes(app)
         self.themes.apply(self.gui_theme)
-        self.messages_shown = None
-        self.jobs_shown = None
-        self.queue_shown = None
-        self.queue_items = []
+        self.messages_shown = 0     # of message_count
+        self.log_follow = True
+        self.log_scrolling = False
         self.queue_button_state = None
         self.closing = False
         self.bridge = Bridge()
@@ -1100,17 +1155,16 @@ class DesktopManager(DesktopFileManager):
         return strip
 
     def transfer_panel(self):
-        self.queue_view = tree([title for title, _ in QUEUE_COLUMNS])
-        for index, (_title, width) in enumerate(QUEUE_COLUMNS):
-            self.queue_view.setColumnWidth(index, width)
-        self.queue_view.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.queue_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.queue_view.customContextMenuRequested.connect(self.queue_menu)
+        self.job_views = [JobView(self, job_list) for job_list in JOB_LISTS]
+        self.failed_view = self.job_views[-1]
         # Shown only while checks are on; the jobs keep their results either way.
         self.show_verified_column(self.verify)
         panel = W.QTabWidget()
         panel.setMinimumHeight(150)
-        panel.addTab(self.queue_view, "Transfer queue")
+        for view in self.job_views:
+            panel.addTab(view.view, view.spec.title)
+        # The Failed tab appears only while there are failed transfers.
+        panel.setTabVisible(panel.indexOf(self.failed_view.view), False)
         self.queue_button = button("", lambda: self.set_queue_running(not self.queue_running))
         self.queue_button.setFlat(True)
         panel.setCornerWidget(self.queue_button, Qt.Corner.TopRightCorner)
@@ -1118,9 +1172,27 @@ class DesktopManager(DesktopFileManager):
         self.activity.setReadOnly(True)
         self.activity.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
         self.activity.setLineWrapMode(W.QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.activity.setMaximumBlockCount(self.messages.maxlen)
+        bar = self.activity.verticalScrollBar()
+        bar.valueChanged.connect(self.log_scrolled)
+        bar.rangeChanged.connect(lambda *_: self.follow_log())
         panel.addTab(self.activity, "Activity log")
+        panel.currentChanged.connect(lambda index: panel.widget(index) is self.activity and self.follow_log())
         self.panel = panel
         return panel
+
+    def log_scrolled(self, value):
+        # Follow new lines while the log is scrolled to the end; scrolling up to read stops that
+        # until it is scrolled back down. A hidden log has no real size, so it decides nothing.
+        if not self.log_scrolling and self.activity.isVisible():
+            self.log_follow = value >= self.activity.verticalScrollBar().maximum() - 2
+
+    def follow_log(self):
+        if self.log_follow:
+            bar = self.activity.verticalScrollBar()
+            self.log_scrolling = True
+            bar.setValue(bar.maximum())
+            self.log_scrolling = False
 
     def shortcuts(self):
         def add(sequence, action):
@@ -1167,38 +1239,32 @@ class DesktopManager(DesktopFileManager):
             view.set_folders_visible(self.show_folders)
 
     def show_verified_column(self, visible):
-        self.queue_view.setColumnHidden(len(QUEUE_COLUMNS) - 1, not visible)
+        for view in self.job_views:
+            view.show_verified_column(visible)
 
     def apply_theme(self, theme):
         self.themes.apply(theme)
 
     # Menus
 
-    def selected_jobs(self):
-        return [item.job for item in self.queue_view.selectedItems()]
-
-    def queue_menu(self, position):
-        if self.queue_view.itemAt(position) is None:
-            self.queue_view.clearSelection()
-        selected = self.selected_jobs()
-        jobs = [job for job in selected if job.status == "Queued"]
-        current = {job.priority for job in jobs}
-        retry = [job for job in selected if job.status in ("Failed", "Cancelled")]
-        removable = [job for job in selected if job is not self.active_transfer]
-        finished = any(job.status in ("Done", "Failed", "Cancelled") for job in self.queue)
+    def job_menu(self, job_view, position):
+        if job_view.view.itemAt(position) is None:
+            job_view.view.clearSelection()
+        selected = job_view.selected()
         menu = W.QMenu(self.window)
-        for text, action, enabled in (("Retry", lambda: self.retry(retry), bool(retry)),
-                                      ("Remove from queue", lambda: self.remove_jobs(removable), bool(removable)),
-                                      ("Clear finished", self.clear_finished, finished)):
+        for text, action, enabled in list_actions(self, job_view.spec, selected):
             menu.addAction(text, action).setEnabled(enabled)
-        menu.addSection("Priority" if jobs else "Priority (only for queued files)")
-        for priority, name in enumerate(PRIORITIES):
-            action = menu.addAction(name, lambda priority=priority: self.set_priority(jobs, priority))
-            action.setCheckable(True)
-            # Mark the priority only when every selected queued file shares it.
-            action.setChecked(current == {priority})
-            action.setEnabled(bool(jobs))
-        popup(menu, self.queue_view, position)
+        if job_view.spec.key == "queue":
+            jobs = [job for job in selected if job.status == "Queued"]
+            current = {job.priority for job in jobs}
+            menu.addSection("Priority" if jobs else "Priority (only for queued files)")
+            for priority, name in enumerate(PRIORITIES):
+                action = menu.addAction(name, lambda priority=priority: self.set_priority(jobs, priority))
+                action.setCheckable(True)
+                # Mark the priority only when every selected queued file shares it.
+                action.setChecked(current == {priority})
+                action.setEnabled(bool(jobs))
+        popup(menu, job_view.view, position)
 
     def edit_servers(self, site=None):
         SiteManager(self, site).exec()
@@ -1255,35 +1321,24 @@ class DesktopManager(DesktopFileManager):
         self.connect_button.setEnabled(not self.busy)
         self.cancel_button.setEnabled(self.cancellable)
 
-        jobs = tuple(queue_row(job) for job in self.queue)
-        identities = [id(job) for job in self.queue]
-        if identities == self.queue_shown:
-            # Same jobs in the same order: update only the rows that changed, such as progress.
-            for item, new, old in zip(self.queue_items, jobs, self.jobs_shown):
-                if new != old:
-                    for column, (value, previous) in enumerate(zip(new, old)):
-                        if value != previous:
-                            item.setText(column, value)
-                    item.setToolTip(2, new[2])
-                    item.show_verified()
-            self.jobs_shown = jobs
-        elif jobs != self.jobs_shown:
-            # Rebuilding the rows drops the selection, so restore it by job.
-            selected = {id(job) for job in self.selected_jobs()}
-            self.queue_view.clear()
-            self.queue_items = [QueueItem(row, job) for row, job in zip(jobs, self.queue)]
-            self.queue_view.addTopLevelItems(self.queue_items)
-            for item in self.queue_items:
-                item.setToolTip(2, item.text(2))
-                item.setSelected(id(item.job) in selected)
-            self.jobs_shown, self.queue_shown = jobs, identities
+        for view in self.job_views:
+            shown = view.update(self.queue)
+            if view is self.failed_view:
+                index = self.panel.indexOf(view.view)
+                if bool(shown) != self.panel.isTabVisible(index):
+                    if not shown and self.panel.currentIndex() == index:
+                        self.panel.setCurrentIndex(0)
+                    self.panel.setTabVisible(index, bool(shown))
 
-        messages = tuple(self.messages)
-        if messages != self.messages_shown:
-            self.activity.setPlainText("\n".join(printable(line.text) for line in messages))
-            self.activity.verticalScrollBar().setValue(self.activity.verticalScrollBar().maximum())
-            self.messages_shown = messages
-        self.status.setText(status_text(self, messages))
+        new = self.new_messages(self.messages_shown)
+        if new:
+            # Add only the new lines; the block limit drops the oldest past what the session keeps.
+            self.log_scrolling = True
+            self.activity.appendPlainText("\n".join(printable(line.text) for line in new))
+            self.log_scrolling = False
+            self.messages_shown = self.message_count
+            self.follow_log()
+        self.status.setText(status_text(self, self.messages))
         state = self.queue_state
         if self.queue_button_state != state:
             self.queue_button_state = state

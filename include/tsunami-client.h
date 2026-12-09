@@ -110,6 +110,9 @@ extern const u_char     DEFAULT_BLOCKDUMP;      /* the default to write bitmap d
 #define PROGRESS_MARKER            "TSUNAMI-NG-PROGRESS"  /* stderr: marker, bytes received, file size */
 #define BATCH_MARKER               "TSUNAMI-NG-BATCH"     /* stderr: marker, START/DONE/FAILED, file number */
 #define PROGRESS_PERIOD            1000000LL    /* at most one progress line per this many usec */
+#define SAVED_MARKER               "TSUNAMI-NG-SAVED"     /* stderr: marker, bytes from the start safely on disk */
+#define RESUMED_MARKER             "TSUNAMI-NG-RESUMED"   /* stderr: marker, bytes kept from an earlier attempt */
+#define SAVED_PERIOD               2000000LL    /* sync and report the saved prefix this often, in usec */
 
 extern const int        MAX_COMMAND_LENGTH;     /* maximum length of a single command           */
 
@@ -195,6 +198,8 @@ typedef struct {
     char                *passphrase;              /* the passphrase to use for authentication    */
     char                *punch_host;              /* punch UDP through NAT to this server host   */
     int                  progress;                /* print PROGRESS_MARKER lines for file managers */
+    u_int64_t            resume_bytes;            /* bytes of the local file kept from an earlier try */
+    u_int64_t            resume_size;             /* the file size that earlier try was for          */
     char                *ringbuf;                 /* Pointer to ring buffer start                */
 } ttp_parameter_t;    
 
@@ -220,6 +225,10 @@ typedef struct {
     u_int32_t           restart_lastidx;          /* the last index in the restart list          */
     u_int32_t           restart_wireclearidx;     /* the max on-wire block number before react   */
     u_int32_t           on_wire_estimate;         /* the max packets on wire if RTT is 500ms     */
+    u_int32_t           resume_blocks;            /* blocks kept from an earlier try, not requested */
+    u_char             *written;                  /* bitfield of blocks the disk thread wrote    */
+    u_int32_t           written_gapless;          /* every block up to this one is written       */
+    struct timeval      saved_time;               /* when the written prefix was last synced     */
 } ttp_transfer_t;
 
 /* state of a Tsunami session as a whole */
@@ -247,6 +256,7 @@ int            command_dir           (command_t *command, ttp_session_t *session
 int            command_dir_output    (ttp_session_t *session, FILE *output, int machine);
 
 int            got_block             (ttp_session_t* session, u_int32_t blocknr);
+int            ttp_request_restart   (ttp_session_t *session, u_int32_t block);
 
 /* config.c */
 void           reset_client          (ttp_parameter_t *parameter);

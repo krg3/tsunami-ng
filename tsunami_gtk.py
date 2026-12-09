@@ -11,9 +11,9 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
 from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
-                             QUEUE_BUTTON, QUEUE_COLUMNS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
+                             QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
-                             delete_prompt, describe_bookmark, queue_row, site_draft, status_text)
+                             delete_prompt, describe_bookmark, list_actions, site_draft, status_text)
 from tsunami_manager import PRIORITIES, file_size, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
@@ -210,9 +210,9 @@ def popup(menu, widget, event):
         menu.popup_at_pointer(event)
 
 
-def confirm_delete(parent, entries, remote):
+def confirm_delete(parent, entries, remote, queued=0):
     """Ask before deleting; returns True to go ahead."""
-    question, detail = delete_prompt(entries, remote)
+    question, detail = delete_prompt(entries, remote, queued)
     dialog = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.WARNING,
                                buttons=Gtk.ButtonsType.NONE, text=question)
     dialog.format_secondary_text(detail)
@@ -405,6 +405,7 @@ class SitePane:
     def context_menu(self, event):
         menu = Gtk.Menu()
         items = (("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.get_sensitive()),
+                 ("Download now" if self.remote else "Upload now", self.copy_now, self.transfer.get_sensitive()),
                  ("Rename…", self.rename, self.renamable() is not None),
                  ("Delete…", self.delete, bool(self.deletable())),
                  None,
@@ -432,7 +433,8 @@ class SitePane:
 
     def delete(self):
         entries = self.deletable()
-        if entries and confirm_delete(self.manager.window, entries, self.remote):
+        if entries and confirm_delete(self.manager.window, entries, self.remote,
+                                      self.manager.waiting_to_delete(self.remote, entries)):
             self.manager.delete(self.remote, entries)
 
     def make_directory(self):
@@ -446,6 +448,10 @@ class SitePane:
         for entry in self.selected():
             if entry.name != "..":
                 self.manager.enqueue(self.remote, entry)
+
+    def copy_now(self):
+        """Queue the selection ahead of everything else and start the queue if it is stopped."""
+        self.manager.transfer_now(self.remote, self.selected())
 
 
 class SiteManager:
@@ -971,6 +977,71 @@ class SiteManager:
             self.dialog.destroy()
 
 
+class JobView:
+    """One tab of transfers. The store's last column holds each row's Transfer, so actions
+    apply to the right job."""
+
+    def __init__(self, manager, spec):
+        self.manager, self.spec = manager, spec
+        self.store = Gtk.ListStore(*[str] * len(spec.columns), object)
+        self.view = Gtk.TreeView(model=self.store)
+        columns = [text_column(self.view, title, index, width)
+                   for index, (title, width) in enumerate(spec.columns)]
+        self.verified_column = columns[spec.verified] if spec.verified >= 0 else None
+        if self.verified_column is not None:
+            self.verified_column.set_cell_data_func(self.verified_column.get_cells()[0], self.verified_cell)
+        self.view.set_tooltip_column(spec.tooltip)
+        self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        self.view.connect("button-press-event", self.button_press)
+        self.view.connect("popup-menu", lambda _: manager.job_menu(self, None))
+        self.widget = scrolled(self.view)
+        self.rows = self.identities = None
+
+    def selected(self):
+        model, paths = self.view.get_selection().get_selected_rows()
+        return [model[path][len(self.spec.columns)] for path in paths]
+
+    def button_press(self, view, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
+            return False
+        select_for_menu(view, event)
+        self.manager.job_menu(self, event)
+        return True
+
+    def verified_cell(self, _column, renderer, model, position, _data):
+        job = model[position][len(self.spec.columns)]
+        colour = VERIFIED_COLOURS.get(job.verified)
+        renderer.set_property("foreground-set", colour is not None)
+        if colour:
+            renderer.set_property("foreground", colour)
+        renderer.set_property("weight", Pango.Weight.BOLD if job.verified == "Mismatch" else Pango.Weight.NORMAL)
+
+    def update(self, queue):
+        """Show this tab's jobs; returns how many there are."""
+        jobs = self.spec.jobs(queue)
+        rows = tuple(self.spec.row(job) for job in jobs)
+        identities = [id(job) for job in jobs]
+        if identities == self.identities:
+            # Same jobs in the same order: update only the rows that changed, such as progress.
+            for row, new, old in zip(self.store, rows, self.rows):
+                if new != old:
+                    for column, (value, previous) in enumerate(zip(new, old)):
+                        if value != previous:
+                            row[column] = value
+            self.rows = rows
+        elif rows != self.rows or identities != self.identities:
+            # Rebuilding the rows drops the selection, so restore it by job.
+            selected = {id(job) for job in self.selected()}
+            self.store.clear()
+            selection = self.view.get_selection()
+            for row, job in zip(rows, jobs):
+                position = self.store.append((*row, job))
+                if id(job) in selected:
+                    selection.select_iter(position)
+            self.rows, self.identities = rows, identities
+        return len(jobs)
+
+
 class DesktopManager(DesktopFileManager):
     def __init__(self, *options):
         super().__init__(*options)
@@ -983,8 +1054,7 @@ class DesktopManager(DesktopFileManager):
         self.themes = Themes(self.window.get_screen())
         self.themes.apply(self.gui_theme)
         self.wake_pending = False
-        self.messages_shown = None
-        self.jobs_shown = None
+        self.messages_shown = 0     # of message_count
         self.closing = False
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1057,7 +1127,9 @@ class DesktopManager(DesktopFileManager):
         return settings
 
     def show_verified_column(self, visible):
-        self.verified_column.set_visible(visible)
+        for view in self.job_views:
+            if view.verified_column is not None:
+                view.verified_column.set_visible(visible)
 
     def apply_theme(self, theme):
         self.themes.apply(theme)
@@ -1122,24 +1194,16 @@ class DesktopManager(DesktopFileManager):
         return strip
 
     def transfer_panel(self):
-        # The last column holds each row's Transfer, so actions apply to the right job.
-        self.transfers = Gtk.ListStore(*[str] * len(self.QUEUE_COLUMNS), object)
-        queue = Gtk.TreeView(model=self.transfers)
-        columns = [text_column(queue, title, index, width)
-                   for index, (title, width) in enumerate(self.QUEUE_COLUMNS)]
-        # Shown only while checks are on; the jobs keep their results either way.
-        self.verified_column = columns[-1]
-        self.verified_column.set_visible(self.verify)
-        self.verified_column.set_cell_data_func(self.verified_column.get_cells()[0], self.verified_cell)
-        queue.set_tooltip_column(2)
-        queue.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
-        queue.connect("button-press-event", self.queue_button_press)
-        queue.connect("popup-menu", lambda _: self.queue_menu(None))
-        self.queue_view = queue
-        self.queue_popup = None
+        self.job_views = [JobView(self, job_list) for job_list in JOB_LISTS]
+        self.failed_view = self.job_views[-1]
+        # Shown only while there are failed transfers; show_all() leaves it to update_views.
+        self.failed_view.widget.set_no_show_all(True)
+        self.show_verified_column(self.verify)
+        self.job_popup = None
         panel = Gtk.Notebook()
         panel.set_size_request(-1, 150)
-        panel.append_page(scrolled(queue), label("Transfer queue"))
+        for view in self.job_views:
+            panel.append_page(view.widget, label(view.spec.title))
         self.queue_button = button("", lambda: self.set_queue_running(not self.queue_running))
         self.queue_button.set_always_show_image(True)
         self.queue_button.set_relief(Gtk.ReliefStyle.NONE)
@@ -1147,65 +1211,72 @@ class DesktopManager(DesktopFileManager):
         self.queue_button.show()
         panel.set_action_widget(self.queue_button, Gtk.PackType.END)
         self.queue_button_state = None
-        self.queue_shown = None
         self.activity = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
                                     left_margin=10, right_margin=8, top_margin=6,
                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        panel.append_page(scrolled(self.activity), label("Activity log"))
+        buffer = self.activity.get_buffer()
+        # Right gravity keeps the mark after text added at the end, so scrolling to it shows the latest.
+        self.log_end = buffer.create_mark("end", buffer.get_end_iter(), False)
+        self.log_follow = True
+        self.log_position = 0.0
+        self.log_editing = 0        # edits whose layout is still settling
+        log_area = scrolled(self.activity)
+        adjustment = log_area.get_vadjustment()
+        adjustment.connect("value-changed", self.log_scrolled)
+        adjustment.connect("changed", lambda _adjustment: self.follow_log())
+        panel.append_page(log_area, label("Activity log"))
+        panel.connect("switch-page", lambda _panel, page, _number: page is log_area and self.follow_log())
         self.panel = panel
         return panel
 
-    QUEUE_COLUMNS = QUEUE_COLUMNS
+    def log_scrolled(self, adjustment):
+        # Follow new lines while the log is scrolled to the end; scrolling up to read stops that
+        # until it is scrolled back down. A hidden log has no real size, so it decides nothing.
+        # Adding lines, dropping old ones and GTK's piecemeal layout of them move the view too,
+        # so while that settles only reaching the end counts; after it, a move up that leaves
+        # the end is the user scrolling back.
+        value = adjustment.get_value()
+        if self.activity.get_mapped():
+            if value >= adjustment.get_upper() - adjustment.get_page_size() - 4:
+                self.log_follow = True
+            elif value < self.log_position and not self.log_editing:
+                self.log_follow = False
+        self.log_position = value
 
-    def verified_cell(self, _column, renderer, model, position, _data):
-        job = model[position][len(self.QUEUE_COLUMNS)]
-        colour = VERIFIED_COLOURS.get(job.verified)
-        renderer.set_property("foreground-set", colour is not None)
-        if colour:
-            renderer.set_property("foreground", colour)
-        renderer.set_property("weight", Pango.Weight.BOLD if job.verified == "Mismatch" else Pango.Weight.NORMAL)
+    def log_settled(self):
+        self.log_editing -= 1
+        self.follow_log()
+        return GLib.SOURCE_REMOVE
 
-    queue_row = staticmethod(queue_row)
+    def follow_log(self):
+        if self.log_follow:
+            # scroll_to_mark waits for the new lines' layout, which scroll_to_iter does not.
+            self.activity.scroll_to_mark(self.log_end, 0, False, 0, 1)
 
-    def selected_jobs(self):
-        model, paths = self.queue_view.get_selection().get_selected_rows()
-        return [model[path][len(self.QUEUE_COLUMNS)] for path in paths]
-
-    def queue_button_press(self, view, event):
-        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
-            return False
-        select_for_menu(view, event)
-        self.queue_menu(event)
-        return True
-
-    def queue_menu(self, event):
-        selected = self.selected_jobs()
-        jobs = [job for job in selected if job.status == "Queued"]
-        current = {job.priority for job in jobs}
+    def job_menu(self, job_view, event):
+        selected = job_view.selected()
         menu = Gtk.Menu()
-        retry = [job for job in selected if job.status in ("Failed", "Cancelled")]
-        removable = [job for job in selected if job is not self.active_transfer]
-        finished = any(job.status in ("Done", "Failed", "Cancelled") for job in self.queue)
-        for text, action, enabled in (("Retry", lambda: self.retry(retry), bool(retry)),
-                                      ("Remove from queue", lambda: self.remove_jobs(removable), bool(removable)),
-                                      ("Clear finished", self.clear_finished, finished)):
+        for text, action, enabled in list_actions(self, job_view.spec, selected):
             item = Gtk.MenuItem(label=text)
             item.set_sensitive(enabled)
             item.connect("activate", lambda _, action=action: action())
             menu.append(item)
-        menu.append(Gtk.SeparatorMenuItem())
-        heading = Gtk.MenuItem(label="Priority" if jobs else "Priority (only for queued files)")
-        heading.set_sensitive(False)
-        menu.append(heading)
-        for priority, name in enumerate(PRIORITIES):
-            item = Gtk.CheckMenuItem(label=name, draw_as_radio=True)
-            # Mark the priority only when every selected queued file shares it.
-            item.set_active(current == {priority})
-            item.set_sensitive(bool(jobs))
-            item.connect("activate", lambda _, priority=priority: self.set_priority(jobs, priority))
-            menu.append(item)
-        self.queue_popup = menu  # Keep a reference while the menu is open.
-        popup(menu, self.queue_view, event)
+        if job_view.spec.key == "queue":
+            jobs = [job for job in selected if job.status == "Queued"]
+            current = {job.priority for job in jobs}
+            menu.append(Gtk.SeparatorMenuItem())
+            heading = Gtk.MenuItem(label="Priority" if jobs else "Priority (only for queued files)")
+            heading.set_sensitive(False)
+            menu.append(heading)
+            for priority, name in enumerate(PRIORITIES):
+                item = Gtk.CheckMenuItem(label=name, draw_as_radio=True)
+                # Mark the priority only when every selected queued file shares it.
+                item.set_active(current == {priority})
+                item.set_sensitive(bool(jobs))
+                item.connect("activate", lambda _, priority=priority: self.set_priority(jobs, priority))
+                menu.append(item)
+        self.job_popup = menu  # Keep a reference while the menu is open.
+        popup(menu, job_view.view, event)
         return True
 
     def connection_fields(self):
@@ -1310,35 +1381,33 @@ class DesktopManager(DesktopFileManager):
         self.connect_button.set_sensitive(not self.busy)
         self.cancel_button.set_sensitive(self.cancellable)
 
-        jobs = tuple(self.queue_row(job) for job in self.queue)
-        identities = [id(job) for job in self.queue]
-        if identities == self.queue_shown:
-            # Same jobs in the same order: update only the rows that changed, such as progress.
-            for row, (new, old) in zip(self.transfers, zip(jobs, self.jobs_shown)):
-                if new != old:
-                    for column, (value, previous) in enumerate(zip(new, old)):
-                        if value != previous:
-                            row[column] = value
-            self.jobs_shown = jobs
-        elif jobs != self.jobs_shown:
-            # Rebuilding the rows drops the selection, so restore it by job.
-            selected = {id(job) for job in self.selected_jobs()}
-            self.transfers.clear()
-            selection = self.queue_view.get_selection()
-            for row, job in zip(jobs, self.queue):
-                position = self.transfers.append((*row, job))
-                if id(job) in selected:
-                    selection.select_iter(position)
-            self.jobs_shown, self.queue_shown = jobs, identities
+        for view in self.job_views:
+            shown = view.update(self.queue)
+            if view is self.failed_view and bool(shown) != view.widget.get_visible():
+                if shown:
+                    view.view.show_all()
+                    view.widget.show()  # show_all() skips a widget marked no_show_all
+                else:
+                    if self.panel.get_current_page() == self.panel.page_num(view.widget):
+                        self.panel.set_current_page(0)   # back to the queue, where retried files go
+                    view.widget.hide()
 
-        messages = tuple(self.messages)
-        if messages != self.messages_shown:
+        new = self.new_messages(self.messages_shown)
+        if new:
+            # Add only the new lines, and drop the oldest past what the session keeps.
             buffer = self.activity.get_buffer()
-            buffer.set_text("\n".join(printable(line.text) for line in messages))
-            self.activity.scroll_to_iter(buffer.get_end_iter(), 0, False, 0, 0)
-            self.messages_shown = messages
+            self.log_editing += 1
+            # Layout runs in higher-priority idle steps, so this runs once it is done.
+            GLib.idle_add(self.log_settled, priority=GLib.PRIORITY_LOW)
+            text = "\n".join(printable(line.text) for line in new)
+            buffer.insert(buffer.get_end_iter(), ("\n" if buffer.get_char_count() else "") + text)
+            excess = buffer.get_line_count() - self.messages.maxlen
+            if excess > 0:
+                buffer.delete(buffer.get_start_iter(), buffer.get_iter_at_line(excess))
+            self.messages_shown = self.message_count
+            self.follow_log()
         state = self.queue_state
-        self.status.set_text(status_text(self, messages))
+        self.status.set_text(status_text(self, self.messages))
         if self.queue_button_state != state:
             self.queue_button_state = state
             text, icon, tip = QUEUE_BUTTON[state]

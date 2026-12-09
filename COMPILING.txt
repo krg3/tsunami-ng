@@ -113,6 +113,27 @@ Desktop and terminal file managers
  Turn this off with Compress large files in the Settings menu, or Z in
  the terminal interface.
 
+ Over an SSH connection, files under 8 MiB skip Tsunami: up to 128 of
+ them at a time (32 MiB at most) go as one tar stream through the SSH
+ session already open, which removes the per-file Tsunami handshake.
+ The server needs a tar command; without one, small files go by Tsunami.
+ As with Tsunami, existing files are never replaced, each file is linked
+ into place only once complete, and each file succeeds or fails alone.
+
+ Tsunami transfers that stop partway can resume. While a file arrives,
+ the receiving side syncs it to disk every two seconds; when the
+ transfer fails, is cancelled or the program closes, the part written
+ so far (8 MiB or more) is kept beside the destination as
+ .NAME.tsunami-ng-part. Retry the file, or queue it again later, even
+ after a restart, and the transfer carries on after the kept part. It
+ starts over instead if the source changed: for uploads, the local
+ file's size or modification time; for downloads, samples of the kept
+ part are compared with the server's file. Turn on Verify to check
+ resumed files in full. Removing a stopped file from the list deletes
+ its kept part; kept parts not resumed within 30 days are forgotten.
+ Resumed transfers are not compressed, and files under 8 MiB are simply
+ sent again.
+
  If you built the client outside the checkout, supply its path with
  the --client option. Both launchers accept the same command-line options.
 
@@ -127,9 +148,20 @@ Desktop and terminal file managers
  a connection. Enter connects, E edits the selected profile, and D
  deletes it. Tab switches between file panes.
  Enter opens the highlighted directory, including .. to go up. Insert
- marks or unmarks a file, and F5 queues the marked files or the current
- file for copying to the opposite pane. On a remote file, Enter queues a
- download. F3 opens the queue and F9 opens the menu.
+ marks or unmarks the file or folder under the cursor and moves down,
+ as in Midnight Commander, and * inverts the marks. F5 queues the marked
+ files and folders, or the current one, for copying to the opposite
+ pane, and clears the marks. On a remote file, Enter queues a download.
+ F3 opens the queue and F9 opens the menu. Ctrl+F filters the current
+ pane by name as you type: the arrow keys, Insert and F5 work on the
+ matches, Enter closes the box and keeps the filter, and Esc clears it.
+ Press ? or F1 for a window listing the keys.
+
+ The terminal interface also takes the mouse: click a file or folder to
+ select it, double-click a folder to open it or a file to transfer it,
+ right-click to mark, scroll with the wheel, and click the F keys at the
+ bottom or the menu titles at the top. Hold Shift to select text with
+ the mouse as usual in most terminals.
 
  The remote directory defaults to the remote home. Both interfaces use
  SFTP to browse directories and regular files. Queued transfers keep
@@ -182,3 +214,25 @@ Desktop and terminal file managers
  manager. Managed transfers also save the remote Tsunami process output
  under ~/.tsunami-ng/logs/ on the SSH host, in a separate upload.* or
  download.* file for each transfer attempt that starts a remote process.
+
+PACKAGES
+--------
+
+ packaging/build-packages.sh builds installable packages in containers
+ for Fedora, Debian, Ubuntu, CentOS Stream, Rocky Linux, openSUSE
+ Tumbleweed and Arch Linux, into dist/<target>/:
+
+   packaging/build-packages.sh               # all of them
+   packaging/build-packages.sh debian arch   # just these
+
+ It needs Docker (or Podman, with CONTAINER=podman); use sudo if your
+ user is not in the docker group. The version is in packaging/VERSION.
+ The Packages workflow in .github/workflows builds the same packages on
+ GitHub when started from the Actions tab or when a v* tag is pushed.
+
+ Packages install into /usr/lib/tsunami-ng with tsunami-ng and
+ tsunami-ng-gui in /usr/bin, a desktop entry and an icon. They include
+ statically linked copies of tsunami and tsunamid (make -f Makefile.tui
+ remote), which are the ones uploaded to servers, so they run on servers
+ with an older Linux than the one the package was built on.
+

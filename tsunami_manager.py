@@ -11,24 +11,27 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path, PurePosixPath
-import re
 import secrets
 import shutil
 import stat
 import subprocess
 import tempfile
 from threading import Event
+import threading
 import time
 
 from dataclasses import replace
 from tsunami_compress import (MIN_SIZE, TOOLS, Skipped, choose, compress_local, decompress_local, local_tools,
                               percent)
 from tsunami_profiles import Connection, ServerProfiles, parse_port
+from tsunami_resume import (MIN_RESUME, SAMPLE, ResumeStore, local_samples, partial_name, remote_partial,
+                            resume_key, sample_offsets)
 from tsunami_sftp import Tree
 from tsunami_ssh import RemoteSession, progress_line, run_client, transfer_name
+from tsunami_stream import (STREAM_BYTES, STREAM_FILES, STREAM_MAX_SIZE, STREAM_NAME_BYTES, StreamUnavailable,
+                            download_stream, name_bytes, run_streams, streamable, upload_stream)
 
 
-LOG_TIMESTAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4})  (.*)$")
 
 
 @dataclass(frozen=True)
@@ -45,30 +48,6 @@ class LogLine:
 
 def local_timestamp():
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
-
-
-def read_history(path, limit):
-    with path.open("rb") as history:
-        start = max(0, history.seek(0, os.SEEK_END) - 65536)
-        if start:
-            history.seek(start - 1)
-            if history.read(1) != b"\n":
-                history.readline()
-        else:
-            history.seek(0)
-        tail = os.fsdecode(history.read())
-    lines = deque(maxlen=limit)
-    timestamp = ""
-    for line in tail.splitlines():
-        match = LOG_TIMESTAMP.fullmatch(line)
-        if match:
-            timestamp, message = match.groups()
-            detail = message.startswith("    ")
-            lines.append(LogLine(timestamp, message[4:] if detail else message, detail))
-        elif timestamp and line.startswith("    "):
-            # Old diagnostics inherited the timestamp of their parent entry.
-            lines.append(LogLine(timestamp, line[4:], detail=True))
-    return lines
 
 
 @dataclass(frozen=True)
@@ -101,6 +80,12 @@ class Transfer:
     verified: str = ""  # Waiting, Checking, Verified, Mismatch or Not checked, when checks are on
     note: str = ""      # what an active transfer is doing besides sending, such as compressing
     compression: str = ""   # how compression went, for the log
+    ended: float = 0.0  # when it finished or failed, as time.time()
+    elapsed: object = None  # seconds the transfer took, once it is done
+    error: str = ""     # why it failed or was cancelled, in one line
+    rush: bool = False  # queued with "now": goes ahead of every other waiting file
+    kept: int = 0       # bytes saved in a partial file that a retry carries on from
+    resumed: int = 0    # bytes this transfer kept from an earlier attempt
     samples: deque = field(default_factory=lambda: deque(maxlen=64), repr=False)
 
     RATE_WINDOW = 5.0   # seconds of samples the rate is averaged over
@@ -109,10 +94,15 @@ class Transfer:
     def name(self):
         return self.label or self.entry.name
 
-    def begin(self):
-        self.done, self.started = 0, time.monotonic()
+    def begin(self, done=0):
+        self.done, self.started = done, time.monotonic()
         self.samples.clear()
-        self.samples.append((self.started, 0))
+        self.samples.append((self.started, done))
+
+    def resume_from(self, done):
+        """Count the kept part as done, without it showing in the rate or the time taken."""
+        self.resumed = done
+        self.begin(done)
 
     def record(self, done, total=None):
         """Called from the transfer thread with the receiver's progress. A compressed copy has
@@ -133,6 +123,11 @@ class Transfer:
         (first_time, first_done), (last_time, last_done) = self.samples[0], self.samples[-1]
         return (last_done - first_done) / (last_time - first_time) if last_time > first_time else None
 
+    def end(self, status, error=""):
+        """Mark a job finished: Done, Failed or Cancelled."""
+        self.status, self.ended = status, time.time()
+        self.error = (str(error).splitlines() or [""])[0] if error else ""
+
     def compressing(self, read):
         self.note = f"compressing {100 * read // self.entry.size if self.entry.size else 0}%"
 
@@ -147,7 +142,7 @@ class Transfer:
 
     @property
     def priority_name(self):
-        return PRIORITIES[self.priority]
+        return "Now" if self.rush and self.status == "Queued" else PRIORITIES[self.priority]
 
     @property
     def destination(self):
@@ -156,18 +151,42 @@ class Transfer:
 
 @dataclass
 class Pane:
-    entries: list
+    entries: list           # what the pane shows: every entry, or those matching the filter
     selected: int = 0
     offset: int = 0
+    filter: str = ""        # show only names containing this, ignoring case
+    every: list = None      # all entries while a filter narrows them
 
     def replace(self, entries):
         previous = self.current
-        self.entries = entries
+        self.every = entries if self.filter else None
+        self.entries = self.matching(entries)
+        self.select(previous)
+        self.offset = 0
+
+    @property
+    def all_entries(self):
+        return self.entries if self.every is None else self.every
+
+    def matching(self, entries):
+        needle = self.filter.casefold()
+        return [entry for entry in entries if needle in entry.name.casefold() and entry.name != ".."] \
+            if needle else entries
+
+    def set_filter(self, text):
+        """Narrow the entries to names containing text; empty text shows them all again."""
+        previous, everything = self.current, self.all_entries
+        self.filter = text
+        self.every = everything if text else None
+        self.entries = self.matching(everything)
+        self.select(previous)
+        self.offset = 0
+
+    def select(self, previous):
         self.selected = next(
-            (i for i, entry in enumerate(entries) if previous and entry.name == previous.name),
+            (i for i, entry in enumerate(self.entries) if previous and entry.name == previous.name),
             0,
         )
-        self.offset = 0
 
     @property
     def current(self):
@@ -191,6 +210,7 @@ class Expansion:
     name: str
     local: Path
     remote: PurePosixPath
+    rush: bool = False      # queue its files to go next
 
 
 def walk_local(root, cancel):
@@ -312,11 +332,14 @@ class TransferBatch:
     that moment keeps priorities, Stop queue and Cancel working as for single files.
     """
 
-    def __init__(self, first, allowed, wake, compress=False):
-        self.first, self.allowed, self.direction = first, allowed, first.direction
+    def __init__(self, first, allowed, wake, compress=False, stream=False):
+        # A stream batch's first is a list of jobs, and each answer to "need" is a list too.
+        self.first, self.allowed, self.stream = first, allowed, stream
+        self.direction = (first[0] if stream else first).direction
         self.compress = compress
         self.events, self.requests = queues.Queue(), queues.Queue()
         self.wake = wake
+        self.resumes = None     # the ResumeStore, for batches that can keep partial files
 
     def report(self, *event):
         self.events.put(event)
@@ -397,12 +420,19 @@ def run_jobs(batch, cancel, transfer):
         job = batch.next_job(cancel)
 
 
-def exchange(process, lines, job, request, destination, cancel):
+SAVED_MARKER = b"TSUNAMI-NG-SAVED "
+RESUMED_MARKER = b"TSUNAMI-NG-RESUMED "
+
+
+def exchange(process, lines, job, request, destination, cancel, resume="", saved=None):
     """Ask the batch client for one file and follow its progress until it is done.
-    Raises Refused when only this file failed, RuntimeError when the session is over."""
+    Raises Refused when only this file failed, RuntimeError when the session is over.
+    resume is "BYTES:SIZE" to keep that much of the partial file; saved is called with
+    the bytes, from the start, that the receiver has safely written so far."""
     preamble, details = [], []   # lines before this file's START, then its own
     try:
-        process.stdin.write(os.fsencode(request) + b"\0" + os.fsencode(destination) + b"\0")
+        process.stdin.write(os.fsencode(request) + b"\0" + os.fsencode(destination) + b"\0"
+                            + resume.encode("ascii") + b"\0")
         process.stdin.flush()
     except OSError as error:
         raise RuntimeError(f"The Tsunami client stopped unexpectedly: {error}") from error
@@ -413,6 +443,11 @@ def exchange(process, lines, job, request, destination, cancel):
         update = progress_line(line)
         if update is not None:
             job.record(*update)
+        elif line.startswith(SAVED_MARKER) and line[len(SAVED_MARKER):].strip().isdigit():
+            if saved is not None:
+                saved(int(line[len(SAVED_MARKER):]))
+        elif line.startswith(RESUMED_MARKER) and line[len(RESUMED_MARKER):].strip().isdigit():
+            job.resume_from(int(line[len(RESUMED_MARKER):]))
         elif line.startswith(BATCH_MARKER) and line[len(BATCH_MARKER):].split():
             outcome = line[len(BATCH_MARKER):].split()[0]
             if outcome == b"START":
@@ -479,27 +514,34 @@ def download_batch(client, session, batch, cancel):
     compression = Compression(session, batch, cancel)
 
     def fetch(job):
-        staging = prepare_download(job)
+        if os.path.lexists(job.local):
+            raise FileExistsError(f"Destination already exists: {job.local}")
+        # Files queued as part of a folder go into subfolders that may not exist yet.
+        job.local.parent.mkdir(parents=True, exist_ok=True)
+        resume = Resume(session, batch, job, cancel)
+        # A kept part is of the original file, so a resumed transfer is never compressed.
+        tool = None if resume.request or not work else compression.tool(job)
+        packed = None
+        if tool:
+            job.note = "compressing on the server"
+            try:
+                packed, size = session.compress_remote(tool, job.remote, work, cancel, job.compressing)
+            except Skipped as reason:
+                job.compression = f"sent uncompressed: {reason}"
+            finally:
+                job.note = ""
+        if packed is None:
+            return resume.run(lambda request, saved: receive(process, lines, job, resume.partial, cancel,
+                                                            request, saved))
+        staging = Path(tempfile.mkdtemp(prefix=".tsunami-ng-", dir=job.local.parent))
         try:
-            tool = compression.tool(job) if work else None
-            packed = None
-            if tool:
-                job.note = "compressing on the server"
-                try:
-                    packed, size = session.compress_remote(tool, job.remote, work, cancel, job.compressing)
-                except Skipped as reason:
-                    job.compression = f"sent uncompressed: {reason}"
-                finally:
-                    job.note = ""
-            if packed is None:
-                return receive(process, lines, job, staging, cancel)
             received = staging / ("download" + TOOLS[tool]["suffix"])
             details = exchange(process, lines, job, packed, received, cancel)
             job.note = "decompressing"
             decompress_local(tool, received, staging / "download", cancel)
             received.unlink()
             job.compression = f"{tool} to {percent(size, job.entry.size)}"
-            return receive(None, None, job, staging, cancel, details)
+            return receive(None, None, job, staging / "download", cancel, details=details)
         finally:
             job.note = ""
             shutil.rmtree(staging, ignore_errors=True)
@@ -529,28 +571,99 @@ def download_batch(client, session, batch, cancel):
                     process.wait()
 
 
-def prepare_download(job):
-    """Check the destination and make a staging folder beside it for the download."""
-    if os.path.lexists(job.local):
-        raise FileExistsError(f"Destination already exists: {job.local}")
-    # Files queued as part of a folder go into subfolders that may not exist yet.
-    job.local.parent.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=".tsunami-ng-", dir=job.local.parent))
+def receive(process, lines, job, received, cancel, resume="", saved=None, details=None):
+    """Have the batch client fetch one file into received, then link it into place.
+    With details, the file is already there, decompressed."""
+    if details is None:
+        details = exchange(process, lines, job, job.remote, received, cancel, resume, saved)
+    if received.stat().st_size != job.entry.size:
+        raise OSError("Downloaded size differs from the queued size. Refresh and try again.")
+    os.link(received, job.local)
+    received.unlink()
+    return details
 
 
-def receive(process, lines, job, staging, cancel, details=None):
-    """Have the batch client fetch one file into staging, then move it into place.
-    With details, the file is already in staging, decompressed."""
-    received = staging / "download"
-    try:
-        if details is None:
-            details = exchange(process, lines, job, job.remote, received, cancel)
-        if received.stat().st_size != job.entry.size:
-            raise OSError("Downloaded size differs from the queued size. Refresh and try again.")
-        os.link(received, job.local)
+class Resume:
+    """Keeping and carrying on from the part of a file a stopped Tsunami transfer saved."""
+
+    def __init__(self, session, batch, job, cancel):
+        self.store, self.job, self.session, self.batch = batch.resumes, job, session, batch
+        self.key = resume_key(session, job)
+        download = job.direction == "Get"
+        self.partial = partial_name(job.local) if download else remote_partial(job)
+        self.source = None if download else os.stat(job.local)
+        self.request = ""
+        record = self.store.get(self.key) if self.store is not None else None
+        job.kept = job.resumed = 0
+        if record and record.get("saved", 0) >= MIN_RESUME and record.get("size") == job.entry.size:
+            problem = self.check(record, cancel)
+            if problem:
+                batch.report("log", f"Starting {job.name} over: {problem}")
+                self.discard()
+            else:
+                self.request = f"{record['saved']}:{job.entry.size}"
+                job.kept = record["saved"]
+                batch.report("log", f"Resuming {job.name} after the {file_size(job.kept)} kept earlier "
+                                    f"({100 * job.kept // job.entry.size}%)")
+        elif record:
+            self.discard()
+
+    def check(self, record, cancel):
+        """Why a kept part no longer fits its file, or None if it does."""
+        if self.job.direction == "Put":
+            if (self.source.st_size, self.source.st_mtime_ns) != (record.get("size"), record.get("mtime_ns")):
+                return "the local file changed since it was stopped"
+            return None     # the receiver checks that its partial file is still there
+        try:
+            info = os.lstat(self.partial)
+        except OSError:
+            return "the kept part is gone"
+        if not stat.S_ISREG(info.st_mode) or info.st_size < record["saved"]:
+            return "the kept part is incomplete"
+        offsets = sample_offsets(record["saved"])
+        theirs = self.session.samples(self.job.remote, offsets, SAMPLE, cancel)
+        try:
+            ours = local_samples(self.partial, offsets)
+        except OSError:
+            return "the kept part cannot be read"
+        if theirs != ours:
+            return "the file on the server changed since it was stopped"
+        return None
+
+    def saved(self, done):
+        if self.store is None or done < MIN_RESUME:
+            return
+        self.job.kept = done
+        extra = {"mtime_ns": self.source.st_mtime_ns} if self.source else {}
+        self.store.save(self.key, saved=done, size=self.job.entry.size, partial=str(self.partial), **extra)
+
+    def discard(self):
+        """Forget the kept part and remove its file."""
+        self.job.kept = 0
+        if self.store is not None:
+            self.store.drop(self.key)
+        if self.job.direction == "Get":
+            try:
+                os.unlink(self.partial)
+            except OSError:
+                pass
+        else:
+            self.session.remove_quietly(self.partial)
+
+    def run(self, transfer):
+        """Transfer with resuming; a failure keeps the saved part when it is worth keeping."""
+        try:
+            details = transfer(self.request, self.saved)
+        except BaseException:
+            if self.job.kept < MIN_RESUME:
+                self.discard()
+            raise
+        if self.request and not self.job.resumed:
+            self.batch.report("log", f"Sent {self.job.name} in full: the kept part was no longer on the server")
+        self.job.kept = 0
+        if self.store is not None:
+            self.store.drop(self.key)
         return details
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
 
 
 def upload_batch(session, batch, local_server, cancel):
@@ -561,7 +674,9 @@ def upload_batch(session, batch, local_server, cancel):
     def send(job):
         if job.local.stat().st_size != job.entry.size:
             raise OSError("Local file size changed after it was queued")
-        tool = compression.tool(job)
+        resume = Resume(session, batch, job, cancel)
+        # A kept part is of the original file, so a resumed transfer is never compressed.
+        tool = None if resume.request else compression.tool(job)
         packed = None
         if tool:
             suffix = TOOLS[tool]["suffix"]
@@ -574,7 +689,8 @@ def upload_batch(session, batch, local_server, cancel):
             finally:
                 job.note = ""
         if packed is None:
-            return exchange(process, lines, job, job.local, job.remote, cancel)
+            return resume.run(lambda request, saved: exchange(process, lines, job, job.local, job.remote, cancel,
+                                                             request, saved))
         # The copy lands beside its destination, then the server decompresses it into place.
         remote = str(PurePosixPath(job.remote).parent / f".tsunami-ng-z.{secrets.token_hex(6)}{suffix}")
         installed = False
@@ -655,7 +771,9 @@ class FileManager:
         self.config_path = config_dir / "tsunami-ng.conf"
         self.profiles = ServerProfiles(config_dir)
         self.log_path = config_dir / "tsunami-ng.log"
-        self.messages = deque(maxlen=250)
+        # This session's activity; the log file keeps every session's.
+        self.messages = deque(maxlen=5000)
+        self.message_count = 0          # lines logged so far, so windows can add just the new ones
         self.local = Pane([])
         self.remote = Pane([])
         self.queue = []
@@ -668,6 +786,12 @@ class FileManager:
         self.expansions = []
         self.expand_cancel = Event()
         self.batch = None
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tsunami-ng"
+        self.resumes = ResumeStore(cache / "resume.json")
+        self.streaming = True           # small files go many to a tar stream over SSH, unless the server can't
+        self.local_changed = False      # downloads landed in the local folder since it was last read
+        self.local_scanned = 0.0
+        self.remote_refreshed = 0.0
         self.queue_running = True
         self.verify = False             # check each transfer's SHA-256 against the other side
         self.compress = True            # compress large files with zstd or lz4 when both sides have it
@@ -686,12 +810,6 @@ class FileManager:
         self.gui_theme = "system"       # light or dark, used by the desktop file manager
         self.toolkit = "auto"           # GTK or Qt for the desktop file manager, from its next start
         self.config_dirty = not self.config_path.exists()
-        try:
-            self.messages.extend(read_history(self.log_path, self.messages.maxlen))
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            self.messages.append(LogLine(local_timestamp(), f"Could not read history: {error}"))
         self.read_config()
 
     def read_config(self):
@@ -766,13 +884,22 @@ class FileManager:
         timestamp = local_timestamp()
         records = [LogLine(timestamp, printable(message))]
         records.extend(LogLine(timestamp, printable(line), detail=True) for line in details.splitlines())
-        self.messages.extend(records)
+        self.add_messages(records)
         try:
             fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as stream:
                 stream.write("".join(record.text + "\n" for record in records))
         except OSError as error:
-            self.messages.append(LogLine(local_timestamp(), f"Could not write history: {error}"))
+            self.add_messages([LogLine(local_timestamp(), f"Could not write history: {error}")])
+
+    def add_messages(self, records):
+        self.messages.extend(records)
+        self.message_count += len(records)
+
+    def new_messages(self, shown):
+        """Lines logged since a window had shown shown of them, as many as are still kept."""
+        new = self.message_count - shown
+        return list(self.messages)[-new:] if new > 0 else []
 
     def scan_local(self, directory):
         try:
@@ -838,7 +965,7 @@ class FileManager:
         self.verifier.shutdown(wait=True)
         for job in self.queue:
             if job.status == "Queued":
-                job.status = "Cancelled"
+                job.end("Cancelled", "The program was closed before it started")
                 self.log(f"Cancelled queued file {job.name}")
         self.poll_tasks(start_next=False)
         self.stop_remote()
@@ -972,7 +1099,8 @@ class FileManager:
             self.cancel.set()
             if stop_queue and self.queue_running:
                 self.queue_running = False
-                self.log(f"Cancelling {self.active_transfer.name}; the queue is stopped. "
+                what = self.active_transfer.name if self.active_transfer else "the transfer"
+                self.log(f"Cancelling {what}; the queue is stopped. "
                          "Start the queue to continue, or retry the file from its menu.")
         elif self.expansions:
             self.expand_cancel.set()
@@ -1006,18 +1134,28 @@ class FileManager:
         return any(job.status in active and (str(job.remote) if remote else job.local) == path
                    for job in self.queue)
 
-    def queued_within(self, remote, path):
-        """Whether a waiting or running transfer uses path or anything inside it."""
-        active = ("Queued", "Receiving", "Sending")
+    def jobs_within(self, remote, path, statuses=("Queued", "Receiving", "Sending")):
+        """Transfers in the given states that use path or anything inside it."""
+        found = []
         for job in self.queue:
-            if job.status not in active:
+            if job.status not in statuses:
                 continue
             if remote:
                 if PurePosixPath(job.remote).is_relative_to(path):
-                    return True
+                    found.append(job)
             elif Path(job.local).is_relative_to(path):
-                return True
-        return False
+                found.append(job)
+        return found
+
+    def queued_within(self, remote, path):
+        """Whether a waiting or running transfer uses path or anything inside it."""
+        return bool(self.jobs_within(remote, path))
+
+    def waiting_to_delete(self, remote, entries):
+        """How many queued transfers deleting entries would take off the queue."""
+        base = PurePosixPath(self.remote_directory) if remote else self.local_dir
+        return len({id(job) for entry in entries if entry.name != ".."
+                    for job in self.jobs_within(remote, base / entry.name, ("Queued",))})
 
     def delete(self, remote, entries):
         entries = [entry for entry in entries if entry.name != ".."]
@@ -1028,10 +1166,16 @@ class FileManager:
             self.log("Connect over SSH before changing remote files")
             return
         base = PurePosixPath(self.remote_directory) if remote else self.local_dir
-        busy = [entry.name for entry in entries if self.queued_within(remote, base / entry.name)]
-        if busy:
-            self.log(f"Cannot delete while waiting to transfer: {', '.join(busy)}")
+        running = [entry.name for entry in entries
+                   if self.jobs_within(remote, base / entry.name, ("Receiving", "Sending"))]
+        if running:
+            self.log(f"Cannot delete while transferring: {', '.join(running)}. "
+                     "Cancel the transfer first, then delete.")
             return
+        # Queued transfers of what is deleted could only fail, so they leave the queue with it.
+        waiting = [job for entry in entries for job in self.jobs_within(remote, base / entry.name, ("Queued",))]
+        if waiting:
+            self.remove_jobs(waiting)
         names = entries[0].name if len(entries) == 1 else f"{len(entries)} items"
         if remote:
             items = [(str(base / entry.name), entry.directory) for entry in entries]
@@ -1285,7 +1429,7 @@ class FileManager:
                      "Delete the copy and transfer it again.")
 
     def finish_job(self, job, details=""):
-        job.status = "Done"
+        job.end("Done")
         if self.verify and not job.entry.directory:
             job.verified = "Waiting" if self.managed is not None else "Not checked"
             if self.managed is None:
@@ -1295,30 +1439,34 @@ class FileManager:
         else:
             verb = "Downloaded" if job.direction == "Get" else "Uploaded"
             job.record(job.entry.size)
-            elapsed = time.monotonic() - job.started
-            job.average = job.entry.size / elapsed if elapsed > 0 else None
+            elapsed = job.elapsed = time.monotonic() - job.started
+            sent = job.entry.size - job.resumed
+            job.average = sent / elapsed if elapsed > 0 else None
             speed = f", {transfer_rate(job.average)} average" if job.average else ""
             packed = f"; {job.compression}" if job.compression else ""
+            if job.resumed:
+                packed += f"; resumed after {file_size(job.resumed)} kept earlier"
             self.log(f"{verb} {job.name} to {job.destination} "
-                     f"({file_size(job.entry.size)} in {duration(elapsed)}{speed}{packed})", details)
+                     f"({file_size(sent)} in {duration(elapsed)}{speed}{packed})", details)
+        # The panes are read again from poll_tasks, at most once a second while files keep landing.
         if job.direction == "Get":
-            self.scan_local(self.local_dir)
+            self.local_changed = True
         elif self.shows_new_remote_entry(job.remote):
             self.refresh_needed = True
         if job is self.active_transfer:
             self.active_transfer = None
 
     def fail_job(self, job, error):
-        job.status = "Cancelled" if self.cancel.is_set() else "Failed"
         summary = str(error).splitlines()[0] if str(error) else "Unknown error"
+        job.end("Cancelled" if self.cancel.is_set() else "Failed", summary)
         self.log(f"{job.status} {job.direction} {job.name}: {summary}", str(error))
         if job is self.active_transfer:
             self.active_transfer = None
 
-    def start_job(self, job):
+    def start_job(self, job, quiet=False):
         job.status = "Receiving" if job.direction == "Get" else "Sending"
         self.active_transfer = job
-        if not job.entry.directory:
+        if not job.entry.directory and not quiet:
             self.log(f"{job.direction} {job.name} → {job.destination}")
             job.begin()
 
@@ -1327,10 +1475,10 @@ class FileManager:
         while job is not None and job.entry.directory and job.direction == "Get":
             try:
                 job.local.mkdir(parents=True, exist_ok=True)
-                job.status = "Done"
+                job.end("Done")
                 self.log(f"Created folder {job.local}")
             except OSError as error:
-                job.status = "Failed"
+                job.end("Failed", f"Could not create the folder: {error.strerror or error}")
                 self.log(f"Could not create folder {job.local}: {error.strerror or error}")
             self.scan_local(self.local_dir)
             job = self.next_job()
@@ -1349,6 +1497,11 @@ class FileManager:
                 self.fail_job(event[1], event[2])
             elif event[0] == "log":
                 self.log(event[1])
+            elif event[0] == "need" and any(expansion.rush for expansion in self.expansions):
+                self.batch.requests.put(None)   # end the batch so the folder sent "now" goes next
+            elif event[0] == "need" and self.batch.stream:
+                jobs = self.stream_jobs(self.batch.direction) if self.queue_running and not self.cancel.is_set() else []
+                self.batch.requests.put(jobs or None)
             elif event[0] == "need":
                 job = None
                 if self.queue_running and not self.cancel.is_set():
@@ -1356,18 +1509,55 @@ class FileManager:
                     # Only files this batch's server was started for; anything else ends the batch,
                     # and the queue carries on with it in priority order.
                     if job is not None and (job.direction != self.batch.direction or not batchable(job)
-                                            or batch_key(job) not in self.batch.allowed):
+                                            or batch_key(job) not in self.batch.allowed
+                                            or self.streams(job)):
                         job = None
                 if job is not None:
                     self.start_job(job)
                 self.batch.requests.put(job)
 
+    def streams(self, job):
+        """Whether job goes by tar stream over SSH rather than by Tsunami."""
+        return self.streaming and self.managed is not None and not self.direct and streamable(job)
+
+    def stream_jobs(self, direction, first=None):
+        """Start the next small files in priority order for one tar stream, stopping at any that
+        must go another way, so the queue's order holds."""
+        jobs, size, names = [], 0, 0
+        job = first
+        while len(jobs) < STREAM_FILES:
+            if job is None:
+                job = self.create_local_folders(self.next_job())
+            if job is None or job.direction != direction or not self.streams(job):
+                break
+            if jobs and (size + job.entry.size > STREAM_BYTES or names + name_bytes(job) > STREAM_NAME_BYTES):
+                break
+            size, names = size + job.entry.size, names + name_bytes(job)
+            self.start_job(job, quiet=True)
+            jobs.append(job)
+            job = None
+        return jobs
+
+    def start_stream(self, first):
+        if not getattr(self.managed, "stream_noted", False):
+            self.managed.stream_noted = True
+            self.log(f"Sending files under {file_size(STREAM_MAX_SIZE)} over the SSH connection, "
+                     f"up to {STREAM_FILES} at a time")
+        jobs = self.stream_jobs(first.direction, first)
+        self.batch = TransferBatch(jobs, frozenset(), self.wake, stream=True)
+        self.transfer_task = self.worker.submit(
+            run_streams, self.managed, self.batch, self.cancel,
+            download_stream if first.direction == "Get" else upload_stream)
+
     def start_batch(self, first):
         """Start transferring first, along with the queued files in its direction that may follow it."""
+        if self.streams(first):
+            self.start_stream(first)
+            return
         key = batch_key(first)
         allowed, size = {key: None}, len(os.fsencode(key))
         waiting = sorted((job for job in self.queue if job.status == "Queued" and job.direction == first.direction
-                          and batchable(job) and job is not first),
+                          and batchable(job) and not self.streams(job) and job is not first),
                          key=lambda job: -job.priority)
         for job in waiting:
             key = batch_key(job)
@@ -1378,6 +1568,7 @@ class FileManager:
                 break
             allowed[key] = None
         self.batch = TransferBatch(first, frozenset(allowed), self.wake, self.compress and not self.direct)
+        self.batch.resumes = self.resumes
         self.start_job(first)
         if first.direction == "Get":
             self.transfer_task = self.worker.submit(download_batch, self.client, self.managed, self.batch,
@@ -1394,25 +1585,49 @@ class FileManager:
         if self.transfer_task and self.transfer_task.done():
             self.batch_events()   # anything reported just before the batch finished
             job = self.active_transfer
+            # Every job still marked as running belongs to the task that just ended.
+            running = [other for other in self.queue if other.status in ("Receiving", "Sending")]
             try:
                 details = self.transfer_task.result()
                 if self.batch is None and job is not None:
                     self.finish_job(job, details)
+            except StreamUnavailable as reason:
+                self.streaming = False
+                for other in running:
+                    other.status, other.done = "Queued", 0
+                self.log(f"Sending small files by Tsunami instead: {reason}")
             except (OSError, ValueError, RuntimeError) as error:
-                if job is not None:
-                    self.fail_job(job, error)
+                if len(running) == 1:
+                    self.fail_job(running[0], error)
+                elif running:
+                    status = "Cancelled" if self.cancel.is_set() else "Failed"
+                    for other in running:
+                        other.end(status, "Cancelled" if status == "Cancelled"
+                                  else str(error) or "Unknown error")
+                    if status == "Cancelled":
+                        self.log(f"Cancelled {len(running)} transfers")
+                    else:
+                        summary = str(error).splitlines()[0] if str(error) else "Unknown error"
+                        self.log(f"Failed {len(running)} transfers: {summary}", str(error))
                 elif self.batch is not None:
                     self.log(f"{'Download' if self.batch.direction == 'Get' else 'Upload'} batch stopped: {str(error).splitlines()[0] if str(error) else error}",
                              str(error))
             self.transfer_task = self.active_transfer = self.batch = None
 
+        now = time.monotonic()
+        if self.local_changed and (self.transfer_task is None or now - self.local_scanned >= 1.0):
+            self.local_changed, self.local_scanned = False, now
+            self.scan_local(self.local_dir)
         if not start_next:
             return
-        if self.refresh_needed and not self.browse_task:
-            self.refresh_needed = False
+        if (self.refresh_needed and not self.browse_task
+                and (self.transfer_task is None or now - self.remote_refreshed >= 2.0)):
+            self.refresh_needed, self.remote_refreshed = False, now
             self.list_remote()
         if self.transfer_task or not self.queue_running:
             return
+        if any(expansion.rush for expansion in self.expansions):
+            return  # a folder sent "now" is still being listed; its files go first
         job = self.create_local_folders(self.next_job())
         if job is None:
             return
@@ -1432,16 +1647,17 @@ class FileManager:
                 job.entry.size, self.local_server, self.cancel, job.record)
 
     def next_job(self):
-        """The queued job with the highest priority; the earliest queued among equals."""
-        waiting = [(job.priority, -index, job) for index, job in enumerate(self.queue)
+        """The queued job with the highest priority; the earliest queued among equals. Files
+        queued with "now" go before all others."""
+        waiting = [(job.rush, job.priority, -index, job) for index, job in enumerate(self.queue)
                    if job.status == "Queued"]
-        return max(waiting, key=lambda item: item[:2])[2] if waiting else None
+        return max(waiting, key=lambda item: item[:3])[3] if waiting else None
 
     def set_priority(self, jobs, priority):
         """Set the priority of queued jobs; ones already started or finished are left alone."""
-        changed = [job for job in jobs if job.status == "Queued" and job.priority != priority]
+        changed = [job for job in jobs if job.status == "Queued" and (job.priority != priority or job.rush)]
         for job in changed:
-            job.priority = priority
+            job.priority, job.rush = priority, False   # an explicit priority replaces "now"
         if changed:
             names = changed[0].name if len(changed) == 1 else f"{len(changed)} files"
             self.log(f"Priority of {names} set to {PRIORITIES[priority]}")
@@ -1455,20 +1671,44 @@ class FileManager:
                 continue
             job.status = "Queued"
             job.done = 0
-            job.verified = job.note = job.compression = ""
+            job.verified = job.note = job.compression = job.error = ""
+            job.rush = False
         if again:
             self.log(f"Queued {again[0].name if len(again) == 1 else f'{len(again)} files'} again")
 
     def remove_jobs(self, jobs):
-        """Remove jobs from the queue; a transfer in progress is left alone."""
-        removable = {id(job) for job in jobs if job is not self.active_transfer}
-        before = len(self.queue)
+        """Remove jobs from the queue; transfers in progress are left alone."""
+        removable = {id(job) for job in jobs
+                     if job is not self.active_transfer and job.status not in ("Receiving", "Sending")}
+        removed = [job for job in self.queue if id(job) in removable]
         self.queue[:] = [job for job in self.queue if id(job) not in removable]
-        if before - len(self.queue):
-            self.log(f"Removed {before - len(self.queue)} item{'s' * (before - len(self.queue) != 1)} from the queue")
+        self.forget_kept([job for job in removed if job.kept])
+        if removed:
+            where = "the queue" if all(job.status == "Queued" for job in removed) else "the list"
+            self.log(f"Removed {len(removed)} item{'s' * (len(removed) != 1)} from {where}")
 
-    def clear_finished(self):
-        self.remove_jobs([job for job in self.queue if job.status in ("Done", "Failed", "Cancelled")])
+    def forget_kept(self, jobs):
+        """Remove the partial files of stopped transfers that are no longer wanted."""
+        if not jobs or self.managed is None:
+            return
+        session = self.managed
+        for job in jobs:
+            self.resumes.drop(resume_key(session, job))
+            job.kept = 0
+        downloads = [partial_name(job.local) for job in jobs if job.direction == "Get"]
+        uploads = [remote_partial(job) for job in jobs if job.direction == "Put"]
+        for path in downloads:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if uploads:
+            # Over SSH, so off the main thread.
+            threading.Thread(target=lambda: [session.remove_quietly(path) for path in uploads], daemon=True).start()
+        self.log(f"Removed the kept part{'s' * (len(jobs) != 1)} of {jobs[0].name if len(jobs) == 1 else f'{len(jobs)} files'}")
+
+    def clear_finished(self, statuses=("Done", "Failed", "Cancelled")):
+        self.remove_jobs([job for job in self.queue if job.status in statuses])
 
     @property
     def queue_state(self):
@@ -1488,12 +1728,25 @@ class FileManager:
         else:
             self.log("Transfer queue stopped")
 
-    def enqueue(self, from_remote, entry):
+    def transfer_now(self, from_remote, entries):
+        """Queue entries ahead of everything waiting and make sure the queue runs. A transfer
+        already under way finishes first; these go right after it."""
+        entries = [entry for entry in entries if entry is not None and entry.name != ".."]
+        if not entries:
+            self.log("Select a file or folder to transfer")
+            return
+        for entry in entries:
+            self.enqueue(from_remote, entry, rush=True)
+        if (any(job.rush and job.status == "Queued" for job in self.queue)
+                or any(expansion.rush for expansion in self.expansions)):
+            self.set_queue_running(True)
+
+    def enqueue(self, from_remote, entry, rush=False):
         if entry is None or entry.name == "..":
             self.log("Select a file or folder to transfer")
             return
         if entry.directory:
-            self.enqueue_folder(from_remote, entry)
+            self.enqueue_folder(from_remote, entry, rush)
             return
         if from_remote:
             if not self.direct and (not self.managed or self.starting):
@@ -1522,8 +1775,10 @@ class FileManager:
             remote = str(PurePosixPath(self.remote_directory) / entry.name)
             direction = "Put"
         try:
-            if self.add_job(Transfer(direction, entry, local, remote)):
-                self.log(f"Queued {direction} {entry.name}")
+            job = Transfer(direction, entry, local, remote, priority=len(PRIORITIES) - 1 if rush else NORMAL_PRIORITY,
+                           rush=rush)
+            if self.add_job(job):
+                self.log(f"Queued {direction} {entry.name}" + (" to go next" if rush else ""))
         except ValueError as error:
             self.log(str(error))
 
@@ -1532,15 +1787,21 @@ class FileManager:
         if self.managed and not job.entry.directory:
             transfer_name(job.entry.name)
         active = ("Queued", "Receiving", "Sending")
-        if any(item.direction == job.direction and item.destination == job.destination and
-               item.status in active for item in self.queue):
-            if not job.label:
+        same = next((item for item in self.queue if item.direction == job.direction
+                     and item.destination == job.destination and item.status in active), None)
+        if same is not None:
+            if job.rush and same.status == "Queued":
+                # Asked for now while already waiting: move the queued one up instead.
+                same.rush, same.priority = True, job.priority
+                if not job.label:
+                    self.log(f"Moved {same.name} to the front of the queue")
+            elif not job.label:
                 self.log(f"Destination already queued: {job.destination}")
             return False
         self.queue.append(job)
         return True
 
-    def enqueue_folder(self, from_remote, entry):
+    def enqueue_folder(self, from_remote, entry, rush=False):
         if not self.managed or self.starting:
             self.log("Shared-file servers have no folders to download" if self.direct and from_remote
                      else "Connect over SSH before queuing a folder")
@@ -1553,7 +1814,7 @@ class FileManager:
             task = self.browser.submit(self.managed.walk, str(remote), self.expand_cancel)
         else:
             task = self.browser.submit(walk_local, local, self.expand_cancel)
-        self.expansions.append(Expansion(task, "Get" if from_remote else "Put", entry.name, local, remote))
+        self.expansions.append(Expansion(task, "Get" if from_remote else "Put", entry.name, local, remote, rush))
         self.log(f"Listing {remote if from_remote else local} to queue its files")
 
     def finish_expansions(self):
@@ -1582,7 +1843,9 @@ class FileManager:
                 existing += 1
                 continue
             try:
-                added = self.add_job(Transfer(expansion.direction, entry, local, str(remote), label=label))
+                added = self.add_job(Transfer(expansion.direction, entry, local, str(remote), label=label,
+                                              priority=len(PRIORITIES) - 1 if expansion.rush else NORMAL_PRIORITY,
+                                              rush=expansion.rush))
             except ValueError:
                 unsendable.append(label)
                 continue
@@ -1622,11 +1885,16 @@ def launch_options(description, gui=False):
     root = Path(__file__).resolve().parent
     adjacent = root / "client" / "tsunami"
     local_server = root / "server" / "tsunamid"
-    server_binary = (args.server_binary or local_server).resolve()
+    # Statically linked copies, when built (make -f Makefile.tui remote), run on servers with
+    # an older Linux than this one, so they are the ones uploaded.
+    static = root / "remote"
+    server_binary = (args.server_binary or (static / "tsunamid" if (static / "tsunamid").is_file()
+                                            else local_server)).resolve()
     client = args.client or (str(adjacent) if adjacent.is_file() else shutil.which("tsunami"))
     if not client or not os.access(client, os.X_OK):
         parser.error("Build the Tsunami client first or supply its path with --client")
-    client_binary = (args.remote_client_binary or Path(client)).resolve()
+    client_binary = (args.remote_client_binary or (static / "tsunami" if (static / "tsunami").is_file()
+                                                   else Path(client))).resolve()
     config_dir = Path.home() / ".config" / "tsunami-ng"
     try:
         config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

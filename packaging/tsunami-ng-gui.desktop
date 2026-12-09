@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tsunami NG
+GenericName=File Transfer
+Comment=Fast file transfers with the Tsunami UDP protocol
+Exec=tsunami-ng-gui
+Icon=tsunami-ng
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=tsunami-ng-gui
