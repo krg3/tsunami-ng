@@ -316,5 +316,6 @@ MACOS APP
 
  Unsigned copies from elsewhere are blocked by Gatekeeper; open them with
  right-click, Open, or allow them in System Settings, Privacy & Security.
- Settings and history stay in ~/.config/tsunami-ng, as on Linux. The app
- finds zstd and lz4 for compression in Homebrew's folders.
+ Settings and history stay in ~/.config/tsunami-ng, as on Linux. The local
+ pane opens in the home folder the first time, then in the folder last
+ used. The app finds zstd and lz4 for compression in Homebrew's folders.
