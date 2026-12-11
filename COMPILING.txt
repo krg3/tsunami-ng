@@ -275,3 +275,46 @@ PACKAGES
  with an older Linux than the one the package was built on. Building
  needs network access for cargo to fetch the Rust crates.
 
+
+MACOS APP
+---------
+
+ packaging/macos/build-app.sh builds Tsunami NG.app and a disk image for
+ Apple silicon Macs, into dist/macos/. Run it on an Apple silicon Mac
+ with rustup (for cargo) and uv:
+
+   packaging/macos/build-app.sh
+
+ The app is the Qt desktop file manager with Python and PySide6 inside
+ (packaging/macos/requirements.txt), macOS builds of tsunami and
+ tsunamid for transfers on the Mac, and Linux builds of both for x86_64
+ and aarch64 servers. Before uploading, the app asks the server's
+ uname -m and sends the matching build. Linux installs have no such
+ folders and upload remote/tsunami and remote/tsunamid as before.
+
+ The Linux builds come from HELPERS=<folder>, which holds x86_64/ and
+ aarch64/ as make -f Makefile.tui remote makes them on Linux. Without
+ HELPERS, the script cross-compiles them with cargo-zigbuild and zig
+ (brew install zig; cargo install cargo-zigbuild). Those are linked
+ dynamically against glibc 2.17, so they run on nearly every Linux
+ server but not on musl ones such as Alpine. The "macOS app" workflow
+ in .github/workflows builds the helpers natively on Linux, then the app.
+
+ On macOS the engine sends packets one call each and receives with
+ recvmsg, as macOS lacks Linux's sendmmsg, recvmmsg and UDP GSO, so a Mac
+ sends more slowly than Linux would on the same link. Downloads, where
+ the Linux server sends, are unaffected.
+
+ The app is signed ad hoc, which runs on the Mac that built it. To give
+ it to others, sign it with a Developer ID: set CODESIGN_IDENTITY to the
+ identity and BUNDLE_ID to a reverse domain of yours, build, then
+ notarize and staple the disk image:
+
+   xcrun notarytool submit dist/macos/Tsunami-NG-*.dmg \
+       --keychain-profile <profile> --wait
+   xcrun stapler staple dist/macos/Tsunami-NG-*.dmg
+
+ Unsigned copies from elsewhere are blocked by Gatekeeper; open them with
+ right-click, Open, or allow them in System Settings, Privacy & Security.
+ Settings and history stay in ~/.config/tsunami-ng, as on Linux. The app
+ finds zstd and lz4 for compression in Homebrew's folders.

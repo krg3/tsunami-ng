@@ -140,6 +140,10 @@ def read_output(stream):
     return os.fsdecode(without_progress(stream.read())[-16384:]).strip()
 
 
+# Machine types the macOS app carries Linux programs for, as uname -m names them.
+HELPER_MACHINES = ("x86_64", "aarch64")
+
+
 class RemoteSession:
     def __init__(self, target, port, server_binary, client_binary, *, ssh_port=None):
         self.target = target
@@ -152,6 +156,7 @@ class RemoteSession:
         self.binaries = set()
         self.tools = None       # compression tools the server has, once asked
         self.tar = None         # whether the server has tar for small-file streams, once asked
+        self.machine = None     # the server's machine type, once asked (see helper)
 
     def authenticate(self, cancel=None, askpass=None):
         command = ["ssh", *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
@@ -274,6 +279,22 @@ class RemoteSession:
             return None
         digests = os.fsdecode(output).split()
         return digests if len(digests) == len(offsets) else None
+
+    def helper(self, binary, cancel):
+        """The program to upload for binary. The macOS app has no Linux programs of its own to
+        send, so it carries one build per machine type, in folders beside where binary would
+        be, named as uname -m names them (x86_64, aarch64); binary itself is not there. Linux
+        installs, which have no such folders, upload binary itself."""
+        if binary.is_file() or not any((binary.parent / machine).is_dir() for machine in HELPER_MACHINES):
+            return binary
+        if self.machine is None:
+            output, _ = run_client(self.ssh("uname -m"), cancel, timeout=15)
+            self.machine = os.fsdecode(output).strip()
+        build = binary.parent / self.machine / binary.name
+        if not build.is_file():
+            raise FileNotFoundError(f"This app has no {binary.name} for {self.machine or 'unknown'} servers; "
+                                    f"it has builds for {', '.join(HELPER_MACHINES)}")
+        return build
 
     def provision(self, name, binary, cancel):
         if name in self.binaries:
@@ -414,8 +435,9 @@ class RemoteSession:
                 raise ValueError(f"Cannot serve {source} over Tsunami")
         files = " ".join(shlex.quote(str(source)) for source in sources)
         # provision() keeps whatever copy is installed, so name each build by its contents.
-        daemon = versioned_name("tsunamid", self.server_binary)
-        self.provision(daemon, self.server_binary, cancel)
+        server_binary = self.helper(self.server_binary, cancel)
+        daemon = versioned_name("tsunamid", server_binary)
+        self.provision(daemon, server_binary, cancel)
         secret = secrets.token_hex(32)
         script = f"""
             receiver=${{SSH_CONNECTION%% *}}
@@ -486,8 +508,9 @@ class RemoteSession:
         if source.stat().st_size != size:
             raise OSError("Local file size changed after it was queued")
         # provision() keeps whatever copy is installed, so name each build by its contents.
-        self.receiver = versioned_name("tsunami", self.client_binary)
-        self.provision(self.receiver, self.client_binary, cancel)
+        client_binary = self.helper(self.client_binary, cancel)
+        self.receiver = versioned_name("tsunami", client_binary)
+        self.provision(self.receiver, client_binary, cancel)
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
         command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}", request]
@@ -649,8 +672,9 @@ class RemoteSession:
         for source in sources:
             if not source.is_absolute() or "\n" in str(source) or "\r" in str(source):
                 raise ValueError(f"Cannot serve {source} over Tsunami")
-        self.receiver = versioned_name("tsunami", self.client_binary)
-        self.provision(self.receiver, self.client_binary, cancel)
+        client_binary = self.helper(self.client_binary, cancel)
+        self.receiver = versioned_name("tsunami", client_binary)
+        self.provision(self.receiver, client_binary, cancel)
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tsunami-ng"
