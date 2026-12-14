@@ -510,7 +510,9 @@ impl<'a> Session<'a> {
         } else {
             0
         };
+        // macOS has no posix_fadvise, and reads ahead on its own.
         // SAFETY: advice about an open descriptor.
+        #[cfg(target_os = "linux")]
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
         self.send(&Msg::FileInfo { file: file_id, size, start_block: start }).map_err(Stop::End)?;
         if self.config.verbose {

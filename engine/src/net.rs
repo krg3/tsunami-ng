@@ -1,5 +1,8 @@
 //! UDP sockets with batched sends and receives: GSO where the kernel offers it (one call
 //! sends up to 44 packets), sendmmsg otherwise, and recvmmsg to receive.
+//!
+//! Those calls are Linux's own. On macOS, which has none of them, packets go out one call
+//! each and come in through recvmsg, as many as are waiting per call.
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -78,6 +81,7 @@ pub fn set_timeout(socket: &UdpSocket, timeout: Duration) -> io::Result<()> {
 /// than split. Fragments are lost far more easily than packets (losing either half loses
 /// both, and a receiver's reassembly space soon fills), so the sender probes for a size
 /// that fits instead.
+#[cfg(target_os = "linux")]
 pub fn set_no_fragment(socket: &UdpSocket) {
     let fd = socket.as_raw_fd();
     let probe: libc::c_int = 3; // IP_PMTUDISC_PROBE and IPV6_PMTUDISC_PROBE
@@ -96,18 +100,23 @@ pub fn set_no_fragment(socket: &UdpSocket) {
     }
 }
 
+#[cfg(target_os = "linux")]
 const SOL_UDP: libc::c_int = 17;
+#[cfg(target_os = "linux")]
 const UDP_SEGMENT: libc::c_int = 103;
 
 /// Have the kernel split each send into packets of size bytes; false if it cannot.
+#[cfg(target_os = "linux")]
 pub fn enable_gso(socket: &UdpSocket, size: usize) -> bool {
     set_segment(socket, size as libc::c_int)
 }
 
+#[cfg(target_os = "linux")]
 pub fn disable_gso(socket: &UdpSocket) {
     set_segment(socket, 0);
 }
 
+#[cfg(target_os = "linux")]
 fn set_segment(socket: &UdpSocket, size: libc::c_int) -> bool {
     // SAFETY: setsockopt with a pointer to a c_int and its size.
     unsafe {
@@ -123,6 +132,7 @@ fn set_segment(socket: &UdpSocket, size: libc::c_int) -> bool {
 
 /// Send packets of equal length (the last may be shorter), laid out back to back in data.
 /// With GSO on, data goes in one call; otherwise packet by packet through sendmmsg.
+#[cfg(target_os = "linux")]
 pub fn send_packets(socket: &UdpSocket, data: &[u8], packet: usize, gso: bool, to: SocketAddr) -> io::Result<()> {
     if gso || data.len() <= packet {
         let sent = socket.send_to(data, to)?;
@@ -168,6 +178,7 @@ pub fn send_packets(socket: &UdpSocket, data: &[u8], packet: usize, gso: bool, t
 }
 
 /// Buffers for receiving many packets in one call.
+#[cfg(target_os = "linux")]
 pub struct RecvBatch {
     data: Vec<u8>,
     slot: usize,
@@ -176,6 +187,7 @@ pub struct RecvBatch {
     headers: Vec<libc::mmsghdr>,
 }
 
+#[cfg(target_os = "linux")]
 impl RecvBatch {
     pub fn new(count: usize, slot: usize) -> RecvBatch {
         let mut data = vec![0u8; count * slot];
@@ -227,6 +239,116 @@ impl RecvBatch {
             self.lengths[i] = if truncated { 0 } else { header.msg_len as usize };
         }
         Ok(count as usize)
+    }
+
+    pub fn packet(&mut self, index: usize) -> &mut [u8] {
+        let start = index * self.slot;
+        &mut self.data[start..start + self.lengths[index]]
+    }
+}
+
+// macOS: the same interface without Linux's batch calls.
+
+/// Set the don't-fragment bit on every packet and never fragment locally, as on Linux.
+#[cfg(target_os = "macos")]
+pub fn set_no_fragment(socket: &UdpSocket) {
+    let fd = socket.as_raw_fd();
+    let on: libc::c_int = 1;
+    for (level, name) in [(libc::IPPROTO_IP, libc::IP_DONTFRAG), (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)] {
+        // SAFETY: setsockopt with a pointer to a c_int and its size. The option a socket
+        // does not have (IPv6 on an IPv4 socket) fails harmlessly.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                &on as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+/// macOS cannot segment sends.
+#[cfg(target_os = "macos")]
+pub fn enable_gso(_socket: &UdpSocket, _size: usize) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn disable_gso(_socket: &UdpSocket) {}
+
+/// Send packets of equal length (the last may be shorter), laid out back to back in data,
+/// one call each. Once some are out, a full send buffer is waited out here rather than
+/// returned, so a caller that retries the whole burst never sends a packet twice.
+#[cfg(target_os = "macos")]
+pub fn send_packets(socket: &UdpSocket, data: &[u8], packet: usize, _gso: bool, to: SocketAddr) -> io::Result<()> {
+    for (index, chunk) in data.chunks(packet).enumerate() {
+        let mut waits = 0;
+        loop {
+            match socket.send_to(chunk, to) {
+                Ok(sent) if sent == chunk.len() => break,
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short UDP send")),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if index > 0
+                        && waits < 1000
+                        && matches!(error.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::EAGAIN)) =>
+                {
+                    waits += 1;
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Buffers for receiving many packets in one call.
+#[cfg(target_os = "macos")]
+pub struct RecvBatch {
+    data: Vec<u8>,
+    slot: usize,
+    lengths: Vec<usize>,
+}
+
+#[cfg(target_os = "macos")]
+impl RecvBatch {
+    pub fn new(count: usize, slot: usize) -> RecvBatch {
+        RecvBatch { data: vec![0u8; count * slot], slot, lengths: vec![0; count] }
+    }
+
+    /// Wait for packets, up to the socket's read timeout, then take any others already
+    /// waiting; how many arrived (0 on timeout).
+    pub fn recv(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        let mut count = 0;
+        while count < self.lengths.len() {
+            let flags = if count == 0 { 0 } else { libc::MSG_DONTWAIT };
+            let mut iovec =
+                libc::iovec { iov_base: self.data[count * self.slot..].as_mut_ptr() as *mut libc::c_void, iov_len: self.slot };
+            // SAFETY: a zeroed msghdr is valid; it points at the iovec above, over this
+            // packet's slot in self.data, all of which outlive the call.
+            let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+            header.msg_iov = &mut iovec;
+            header.msg_iovlen = 1;
+            let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut header, flags) };
+            if received < 0 {
+                let error = io::Error::last_os_error();
+                return match error.kind() {
+                    io::ErrorKind::Interrupted if count == 0 => continue,
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted => Ok(count),
+                    // An ICMP error from an earlier send; nothing to do with receiving.
+                    io::ErrorKind::ConnectionRefused => Ok(count),
+                    _ if count > 0 => Ok(count),
+                    _ => Err(error),
+                };
+            }
+            let truncated = header.msg_flags & libc::MSG_TRUNC != 0;
+            self.lengths[count] = if truncated { 0 } else { received as usize };
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn packet(&mut self, index: usize) -> &mut [u8] {

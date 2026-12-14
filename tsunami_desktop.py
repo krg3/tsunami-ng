@@ -6,12 +6,17 @@ from datetime import datetime
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
+import sys
 
 from tsunami_manager import TOOLKITS, FileManager, duration, file_size, printable, transfer_rate
 from tsunami_profiles import Bookmark, Connection
 
 ICON = Path(__file__).resolve().parent / "icons" / "tsunami-ng.png"
 LAUNCHER = Path(__file__).resolve().parent / "tsunami-ng-gui"
+if getattr(sys, "frozen", False):
+    # A packaged app (the macOS one), whose executable is the launcher: SSH runs it to ask
+    # for passwords, which the tsunami-ng-gui script could not do without the app's Python.
+    LAUNCHER = Path(sys.executable)
 
 # Desktops built on Qt, as XDG_CURRENT_DESKTOP and DESKTOP_SESSION name them.
 QT_DESKTOPS = {"kde", "plasma", "plasmawayland", "lxqt", "razor", "deepin", "dde", "ukui", "lumina", "trinity"}

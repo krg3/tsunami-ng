@@ -1,0 +1,50 @@
+# Build the macOS app for Apple silicon. The Linux programs it uploads to servers are built
+# on Linux with make -f Makefile.tui remote, as for the Linux packages, one job per machine
+# type; the macOS job then bundles them. Run it from the Actions tab, or push a tag such as v2.4.
+name: macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  helpers:
+    strategy:
+      matrix:
+        include:
+          - machine: x86_64
+            runner: ubuntu-latest
+          - machine: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -f Makefile.tui remote
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helpers-${{ matrix.machine }}
+          path: remote/
+
+  app:
+    needs: helpers
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: helpers-*
+          path: helpers
+      - name: Arrange helpers
+        run: |
+          for machine in x86_64 aarch64; do
+            mv "helpers/helpers-$machine" "helpers/$machine"
+          done
+      - uses: astral-sh/setup-uv@v6
+      - name: Build
+        run: HELPERS="$PWD/helpers" packaging/macos/build-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsunami-ng-macos-arm64
+          path: dist/macos/*.dmg
