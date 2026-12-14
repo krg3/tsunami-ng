@@ -4,11 +4,13 @@ from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass
 from datetime import datetime
 import importlib.util
+import math
 import os
 from pathlib import Path, PurePosixPath
 import sys
 
-from tsunami_manager import TOOLKITS, FileManager, duration, file_size, printable, transfer_rate
+from tsunami_manager import (MAX_RATE_LIMIT, MIN_RATE_LIMIT, TOOLKITS, FileManager, duration, file_size,
+                             printable, transfer_rate)
 from tsunami_profiles import Bookmark, Connection
 
 ICON = Path(__file__).resolve().parent / "icons" / "tsunami-ng.png"
@@ -147,6 +149,34 @@ def file_rank(entry, folders_first):
 def listing_order(entries, folders_first):
     """Entries in the order a file list shows them before any column is chosen to sort by."""
     return sorted(entries, key=lambda entry: (file_rank(entry, folders_first), entry.name.casefold(), entry.name))
+
+
+# The rate limit sliders run from MIN_RATE_LIMIT to MAX_RATE_LIMIT on a logarithmic scale,
+# so 1 MB/s and 1 GB/s are both easy to pick; this many steps make the whole run.
+RATE_SLIDER_STEPS = 1000
+
+
+def rate_from_slider(position):
+    """KB/s for a slider position, rounded to two significant figures as a person would pick."""
+    span = MAX_RATE_LIMIT / MIN_RATE_LIMIT
+    value = MIN_RATE_LIMIT * span ** (min(max(position, 0), RATE_SLIDER_STEPS) / RATE_SLIDER_STEPS)
+    step = 10 ** max(0, len(str(int(value))) - 2)
+    return max(MIN_RATE_LIMIT, min(MAX_RATE_LIMIT, int(round(value / step) * step)))
+
+
+def slider_from_rate(kilobytes):
+    span = MAX_RATE_LIMIT / MIN_RATE_LIMIT
+    kilobytes = max(MIN_RATE_LIMIT, min(MAX_RATE_LIMIT, kilobytes))
+    return round(RATE_SLIDER_STEPS * math.log(kilobytes / MIN_RATE_LIMIT) / math.log(span))
+
+
+def rate_meaning(kilobytes):
+    """What a limit in KB/s comes to, as in "80 Mbit/s, 4.6 GB in 8 minutes"."""
+    bits = kilobytes * 8 / 1000
+    speed = f"{bits / 1000:.3g} Gbit/s" if bits >= 1000 else f"{bits:.3g} Mbit/s"
+    per_hour = kilobytes * 3600 / 1e6
+    hourly = f"{per_hour / 1000:.3g} TB" if per_hour >= 1000 else f"{per_hour:.3g} GB"
+    return f"{speed} · {hourly} an hour"
 
 
 def when(timestamp):
@@ -386,6 +416,20 @@ class DesktopFileManager(FileManager):
         if enabled != self.log_beside_queue:
             self.log_beside_queue, self.config_dirty = enabled, True
             self.apply_log_layout()
+        self.save_config()
+
+    def choose_rate_limit(self, checked):
+        """The rate limit box was ticked or cleared. Ticking asks for the limits first; when
+        that is cancelled the box goes back to how it was."""
+        if checked == self.rate_limited:
+            return      # the window setting the box to match, not the person
+        if checked:
+            chosen = self.ask_rate_limits(self.download_limit, self.upload_limit)
+            if chosen is not None:
+                self.set_rate_limits(True, *chosen)
+        else:
+            self.set_rate_limits(False)
+        self.show_rate_limit()
         self.save_config()
 
     def choose_verify(self, enabled):

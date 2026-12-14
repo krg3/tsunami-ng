@@ -6,11 +6,12 @@ import signal
 import sys
 
 from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
+                             RATE_SLIDER_STEPS, rate_from_slider, rate_meaning, slider_from_rate,
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
                              delete_prompt, describe_bookmark, file_rank, list_actions, listing_order,
                              qt_binding, site_draft, status_text)
-from tsunami_manager import PRIORITIES, file_size, modified_time, printable
+from tsunami_manager import MAX_RATE_LIMIT, MIN_RATE_LIMIT, PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
 if qt_binding() == "PyQt6":
@@ -114,6 +115,66 @@ def ask_name(parent, title, action, text="", changed_only=False):
     entry.setSelection(0, stem if stem > 0 else len(text))
     entry.setFocus()
     return entry.text() if dialog.exec() == W.QDialog.DialogCode.Accepted else None
+
+
+def ask_rate_limits(parent, download, upload):
+    """Ask for the most a download and an upload may use, in KB/s; returns (download, upload),
+    or None when cancelled. Each has a slider and a box kept in step as either changes."""
+    dialog = W.QDialog(parent)
+    dialog.setWindowTitle("Limit transfer rate")
+    layout = W.QVBoxLayout(dialog)
+    layout.addWidget(W.QLabel("The most each Tsunami transfer may use. Changes apply from the next file."))
+    grid = W.QGridLayout()
+    grid.setHorizontalSpacing(10)
+    layout.addLayout(grid)
+    boxes = []
+    for row, (title, value) in enumerate((("Download", download), ("Upload", upload))):
+        slider = W.QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, RATE_SLIDER_STEPS)
+        slider.setPageStep(RATE_SLIDER_STEPS // 20)
+        slider.setMinimumWidth(300)
+        box = W.QSpinBox()
+        box.setRange(MIN_RATE_LIMIT, MAX_RATE_LIMIT)
+        box.setSingleStep(100)
+        box.setGroupSeparatorShown(True)
+        box.setSuffix(" KB/s")
+        meaning = W.QLabel()
+        meaning.setEnabled(False)       # drawn dimmed, as a note
+        syncing = [False]
+
+        def from_slider(position, box=box, syncing=syncing):
+            if not syncing[0]:
+                syncing[0] = True
+                box.setValue(rate_from_slider(position))
+                syncing[0] = False
+
+        def from_box(value, slider=slider, meaning=meaning, syncing=syncing):
+            # valueChanged comes with each digit typed, so the slider follows the typing.
+            meaning.setText(rate_meaning(value))
+            if not syncing[0]:
+                syncing[0] = True
+                slider.setValue(slider_from_rate(value))
+                syncing[0] = False
+
+        slider.valueChanged.connect(from_slider)
+        box.valueChanged.connect(from_box)
+        box.setValue(value)
+        from_box(value)
+        grid.addWidget(caption(title, box), row * 2, 0)
+        grid.addWidget(slider, row * 2, 1)
+        grid.addWidget(box, row * 2, 2)
+        grid.addWidget(meaning, row * 2 + 1, 1, 1, 2)
+        boxes.append(box)
+    buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Cancel)
+    ok = buttons.addButton("Limit", W.QDialogButtonBox.ButtonRole.AcceptRole)
+    ok.setDefault(True)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    boxes[0].setFocus()
+    if dialog.exec() != W.QDialog.DialogCode.Accepted:
+        return None
+    return tuple(box.value() for box in boxes)
 
 
 def confirm(parent, question, detail, action="Delete", warning=True):
@@ -973,6 +1034,11 @@ class JobView:
         self.view.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(lambda position: manager.job_menu(self, position))
+        # Delete removes the selected rows, as the menu's Remove does; running transfers stay.
+        remove = QtGui.QShortcut(QtGui.QKeySequence(Qt.Key.Key_Delete), self.view)
+        remove.setContext(Qt.ShortcutContext.WidgetShortcut)
+        remove.activated.connect(lambda: self.selected() and (manager.remove_jobs(self.selected()),
+                                                              manager.update_views()))
         self.items, self.rows, self.identities = [], None, None
 
     def selected(self):
@@ -1189,8 +1255,13 @@ class DesktopManager(DesktopFileManager):
         self.folders_toggle.setChecked(self.show_folders)
         self.folders_toggle.setToolTip("Show or hide the folder trees (Ctrl+T)")
         self.folders_toggle.toggled.connect(self.set_folder_trees)
+        self.rate_toggle = W.QCheckBox("Rate limit")
+        self.rate_toggle.setChecked(self.rate_limited)
+        self.rate_toggle.toggled.connect(self.choose_rate_limit)
+        self.show_rate_limit()
         self.cancel_button = button("Cancel", self.cancel_operation, "cancel")
-        for widget in (button("Refresh", self.refresh, "refresh"), hidden, self.folders_toggle, self.cancel_button):
+        for widget in (button("Refresh", self.refresh, "refresh"), self.rate_toggle, hidden, self.folders_toggle,
+                       self.cancel_button):
             actions.addWidget(widget)
         outer.addLayout(actions)
         return strip
@@ -1299,6 +1370,16 @@ class DesktopManager(DesktopFileManager):
 
     def ask_name(self, title, action, text="", changed_only=False):
         return ask_name(self.window, title, action, text, changed_only)
+
+    def ask_rate_limits(self, download, upload):
+        return ask_rate_limits(self.window, download, upload)
+
+    def show_rate_limit(self):
+        self.rate_toggle.setChecked(self.rate_limited)
+        self.rate_toggle.setToolTip(
+            f"Limited to {self.download_limit:,} KB/s down and {self.upload_limit:,} KB/s up. "
+            "Clear and tick again to change." if self.rate_limited
+            else "Limit how fast transfers may go, in each direction")
 
     def apply_folder_trees(self):
         for view in (self.local_view, self.remote_view):

@@ -200,6 +200,22 @@ class Pane:
         self.selected = min(max(0, self.selected + amount), max(0, len(self.entries) - 1))
 
 
+# Transfer rate limits, in KB/s (1000 bytes a second). Tsunami never sends slower than
+# 1 Mbit/s (125 KB/s), nor faster than 40 Gbit/s.
+MIN_RATE_LIMIT = 125
+MAX_RATE_LIMIT = 5_000_000
+DEFAULT_RATE_LIMIT = 10_000
+
+
+def clamp_rate_limit(kilobytes):
+    return max(MIN_RATE_LIMIT, min(MAX_RATE_LIMIT, int(kilobytes)))
+
+
+def megabits(kilobytes):
+    """KB/s as the megabits per second the Tsunami programs take."""
+    return kilobytes * 8 / 1000
+
+
 def check_new_name(name):
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise ValueError(f"Not a usable name: {name!r}")
@@ -303,7 +319,7 @@ def read_shared_files(client, host, port, cancel, secret="", timeout=15):
     return sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
 
 
-def download_file(client, job, host, port, cancel, progress=None):
+def download_file(client, job, host, port, cancel, progress=None, max_rate=None):
     """Download one file from a shared-file server reached directly (no SSH)."""
     if os.path.lexists(job.local):
         raise FileExistsError(f"Destination already exists: {job.local}")
@@ -311,7 +327,9 @@ def download_file(client, job, host, port, cancel, progress=None):
     with tempfile.TemporaryDirectory(prefix=".tsunami-ng-", dir=job.local.parent) as staging:
         output, diagnostics = run_client(
             [client, "--download-file", host, str(port), job.remote, "download"],
-            cancel, cwd=staging, env={**os.environ, "TSUNAMI_NG_PROGRESS": "1"}, progress=progress)
+            cancel, cwd=staging, progress=progress,
+            env={**{key: value for key, value in os.environ.items() if key != "TSUNAMI_NG_MAX_RATE"},
+                 "TSUNAMI_NG_PROGRESS": "1", **({"TSUNAMI_NG_MAX_RATE": f"{max_rate:g}"} if max_rate else {})})
         if cancel.is_set():
             raise RuntimeError("Cancelled")
         received = Path(staging) / "download"
@@ -355,6 +373,7 @@ class TransferBatch:
         self.events, self.requests = queues.Queue(), queues.Queue()
         self.wake = wake
         self.resumes = None     # the ResumeStore, for batches that can keep partial files
+        self.max_rate = None    # Mbit/s the sender may not exceed, when rates are limited
 
     def report(self, *event):
         self.events.put(event)
@@ -566,6 +585,9 @@ def download_batch(client, session, batch, cancel):
         # The remote server runs with --punch, so the client punches to match.
         env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret, "TSUNAMI_NG_PROGRESS": "1",
                "TSUNAMI_NG_PUNCH_HOST": session.host}
+        env.pop("TSUNAMI_NG_MAX_RATE", None)
+        if batch.max_rate:
+            env["TSUNAMI_NG_MAX_RATE"] = f"{batch.max_rate:g}"     # the server sends no faster
         with subprocess.Popen([client, "--download-batch", address, str(tcp_port)], env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as process:
@@ -730,7 +752,7 @@ def upload_batch(session, batch, local_server, cancel):
         return details
 
     sources = [Path(path) for path in batch.allowed]
-    with session.receiver_batch(sources, local_server, cancel) as (process, output, work):
+    with session.receiver_batch(sources, local_server, cancel, batch.max_rate) as (process, output, work):
         lines = OutputReader(output, process)
         run_jobs(batch, cancel, send)
 
@@ -823,6 +845,9 @@ class FileManager:
         self.show_folders = True
         self.folders_first = True       # desktop file lists keep folders above files, however sorted
         self.log_beside_queue = False   # desktop: the activity log beside the transfer lists, not a tab
+        self.rate_limited = False       # cap Tsunami transfers at the limits below
+        self.download_limit = DEFAULT_RATE_LIMIT    # KB/s
+        self.upload_limit = DEFAULT_RATE_LIMIT      # KB/s
         self.remote_status = "Disconnected"
         self.theme = "classic"          # terminal palette, used by the terminal file manager
         self.gui_theme = "system"       # light or dark, used by the desktop file manager
@@ -849,6 +874,13 @@ class FileManager:
             self.log_beside_queue = config.getboolean("panes", "log_beside_queue", fallback=False)
             self.verify = config.getboolean("transfers", "verify", fallback=False)
             self.compress = config.getboolean("transfers", "compress", fallback=True)
+            self.rate_limited = config.getboolean("transfers", "rate_limited", fallback=False)
+            for name in ("download_limit", "upload_limit"):
+                try:
+                    setattr(self, name, clamp_rate_limit(config.getint("transfers", name,
+                                                                       fallback=DEFAULT_RATE_LIMIT)))
+                except ValueError:
+                    self.log(f"Ignoring {name} in the settings: not a whole number of KB/s")
             theme = config.get("appearance", "theme", fallback="classic").strip().lower()
             if theme in TERMINAL_THEMES:
                 self.theme = theme
@@ -883,7 +915,9 @@ class FileManager:
                            "show_folders": str(self.show_folders), "folders_first": str(self.folders_first),
                            "log_beside_queue": str(self.log_beside_queue)}
         config["appearance"] = {"theme": self.theme, "gui_theme": self.gui_theme, "toolkit": self.toolkit}
-        config["transfers"] = {"verify": str(self.verify), "compress": str(self.compress)}
+        config["transfers"] = {"verify": str(self.verify), "compress": str(self.compress),
+                               "rate_limited": str(self.rate_limited),
+                               "download_limit": str(self.download_limit), "upload_limit": str(self.upload_limit)}
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", errors="surrogateescape",
@@ -1368,6 +1402,27 @@ class FileManager:
     def wake(self):
         """Called from transfer threads when they need the main loop; front ends may poll sooner."""
 
+    def rate_cap(self, direction):
+        """Mbit/s a Tsunami transfer in direction (Get or Put) may use, or None for no limit.
+        A batch takes the limit when it starts; small files sent over SSH are not limited."""
+        if not self.rate_limited:
+            return None
+        return megabits(self.download_limit if direction == "Get" else self.upload_limit)
+
+    def set_rate_limits(self, enabled, download=None, upload=None):
+        """Turn the limits on or off and set them, in KB/s; they apply from the next batch."""
+        download = self.download_limit if download is None else clamp_rate_limit(download)
+        upload = self.upload_limit if upload is None else clamp_rate_limit(upload)
+        if (enabled, download, upload) == (self.rate_limited, self.download_limit, self.upload_limit):
+            return
+        self.rate_limited, self.download_limit, self.upload_limit = enabled, download, upload
+        self.config_dirty = True
+        if enabled:
+            note = " from the next file" if self.transfer_task else ""
+            self.log(f"Transfers limited{note}: downloads to {download:,} KB/s, uploads to {upload:,} KB/s")
+        else:
+            self.log("Transfer rates are no longer limited" + (" from the next file" if self.transfer_task else ""))
+
     def set_verify(self, enabled):
         if enabled == self.verify:
             return
@@ -1680,6 +1735,7 @@ class FileManager:
             allowed[key] = None
         self.batch = TransferBatch(first, frozenset(allowed), self.wake, self.compress and not self.direct)
         self.batch.resumes = self.resumes
+        self.batch.max_rate = self.rate_cap(first.direction)
         self.start_job(first)
         if first.direction == "Get":
             self.transfer_task = self.worker.submit(download_batch, self.client, self.managed, self.batch,
@@ -1751,7 +1807,8 @@ class FileManager:
             self.transfer_task = self.worker.submit(self.managed.make_directories, job.remote, self.cancel)
         elif job.direction == "Get":
             self.transfer_task = self.worker.submit(
-                download_file, self.client, job, self.host, self.port, self.cancel, job.record)
+                download_file, self.client, job, self.host, self.port, self.cancel, job.record,
+                self.rate_cap("Get"))
         else:
             self.transfer_task = self.worker.submit(
                 self.managed.upload, job.local, PurePosixPath(job.remote),

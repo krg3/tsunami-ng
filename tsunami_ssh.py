@@ -662,13 +662,14 @@ class RemoteSession:
                 pass    # it also gives up once its connection to the stopped sender fails
 
     @contextmanager
-    def receiver_batch(self, sources, local_server, cancel):
+    def receiver_batch(self, sources, local_server, cancel, max_rate=None):
         """Serve local files to one receiver on the server; yields (process, output, work).
 
         Write NUL-terminated pairs of local source and remote destination to
         process.stdin; the receiver's batch markers and progress lines arrive in
         output, a file. Sources are absolute paths, which are requested by the same names.
-        Files in work, a private local folder, may be requested too, such as compressed copies."""
+        Files in work, a private local folder, may be requested too, such as compressed copies.
+        max_rate, in Mbit/s, caps how fast the local server sends."""
         for source in sources:
             if not source.is_absolute() or "\n" in str(source) or "\r" in str(source):
                 raise ValueError(f"Cannot serve {source} over Tsunami")
@@ -681,7 +682,8 @@ class RemoteSession:
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         work = tempfile.mkdtemp(prefix="work.", dir=cache)
         command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}",
-                   f"--managed-dir={work}", *map(str, sources)]
+                   f"--managed-dir={work}", *([f"--max-rate={max_rate:g}"] if max_rate else []),
+                   *map(str, sources)]
         env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
         # The receiver keeps this shell's process ID, which Cancel uses to stop it mid-file.
         script = (f'echo "{RECEIVER_MARKER.decode()}$$"\n'

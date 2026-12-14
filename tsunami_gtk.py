@@ -11,11 +11,12 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
 from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
+                             RATE_SLIDER_STEPS, rate_from_slider, rate_meaning, slider_from_rate,
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
                              delete_prompt, describe_bookmark, file_rank, list_actions, listing_order,
                              site_draft, status_text)
-from tsunami_manager import PRIORITIES, file_size, modified_time, printable
+from tsunami_manager import MAX_RATE_LIMIT, MIN_RATE_LIMIT, PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
 # Colours for each theme, which STYLE refers to by name.
@@ -260,6 +261,75 @@ def ask_name(parent, title, action, text="", changed_only=False):
     value = entry.get_text()
     dialog.destroy()
     return value if response == Gtk.ResponseType.OK else None
+
+
+def ask_rate_limits(parent, download, upload):
+    """Ask for the most a download and an upload may use, in KB/s; returns (download, upload),
+    or None when cancelled. Each has a slider and a box kept in step as either changes."""
+    dialog = Gtk.Dialog(title="Limit transfer rate", transient_for=parent, modal=True)
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Limit", Gtk.ResponseType.OK).get_style_context().add_class("primary")
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    body = dialog.get_content_area()
+    body.set_border_width(14)
+    body.set_spacing(10)
+    intro = label("The most each Tsunami transfer may use. Changes apply from the next file.")
+    intro.set_xalign(0)
+    body.pack_start(intro, False, False, 0)
+    grid = Gtk.Grid(column_spacing=10, row_spacing=4)
+    body.pack_start(grid, True, True, 0)
+    boxes, values = [], [download, upload]     # values: the latest number in each box, typed or not
+    for row, (title, value) in enumerate((("Download", download), ("Upload", upload))):
+        caption = label(title)
+        caption.set_xalign(0)
+        slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, draw_value=False, hexpand=True,
+                           adjustment=Gtk.Adjustment(lower=0, upper=RATE_SLIDER_STEPS, step_increment=1,
+                                                     page_increment=RATE_SLIDER_STEPS // 20))
+        slider.set_size_request(300, -1)
+        box = Gtk.SpinButton(adjustment=Gtk.Adjustment(lower=MIN_RATE_LIMIT, upper=MAX_RATE_LIMIT,
+                                                       step_increment=100, page_increment=1000),
+                             numeric=True, activates_default=True, width_chars=9)
+        meaning = label("")
+        meaning.set_xalign(0)
+        meaning.get_style_context().add_class("dim-label")
+        caption.set_mnemonic_widget(box)
+        syncing = [False]
+
+        def from_slider(slider, box=box, syncing=syncing):
+            if not syncing[0]:
+                syncing[0] = True
+                box.set_value(rate_from_slider(slider.get_value()))
+                syncing[0] = False
+
+        def from_box(box, slider=slider, meaning=meaning, syncing=syncing, row=row):
+            # Typing updates the slider as each digit goes in, not only on Enter.
+            text = box.get_text().replace(",", "").strip()
+            value = int(text) if text.isdigit() else box.get_value_as_int()
+            value = max(MIN_RATE_LIMIT, min(MAX_RATE_LIMIT, value))
+            values[row] = value
+            meaning.set_text(rate_meaning(value))
+            if not syncing[0]:
+                syncing[0] = True
+                slider.set_value(slider_from_rate(value))
+                syncing[0] = False
+
+        slider.connect("value-changed", from_slider)
+        box.connect("value-changed", from_box)
+        box.connect("changed", from_box)
+        box.set_value(value)
+        slider.set_value(slider_from_rate(value))
+        from_box(box)
+        grid.attach(caption, 0, row * 2, 1, 1)
+        grid.attach(slider, 1, row * 2, 1, 1)
+        grid.attach(box, 2, row * 2, 1, 1)
+        grid.attach(label("KB/s"), 3, row * 2, 1, 1)
+        grid.attach(meaning, 1, row * 2 + 1, 3, 1)
+        boxes.append(box)
+    body.show_all()
+    boxes[0].grab_focus()
+    response = dialog.run()
+    dialog.destroy()
+    return tuple(values) if response == Gtk.ResponseType.OK else None
 
 
 def select_for_menu(view, event):
@@ -1101,6 +1171,7 @@ class JobView:
         self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
         self.view.connect("button-press-event", self.button_press)
         self.view.connect("popup-menu", lambda _: manager.job_menu(self, None))
+        self.view.connect("key-press-event", self.key_press)
         self.widget = scrolled(self.view)
         autosize_columns(self.widget, self.view, columns)
         self.rows = self.identities = None
@@ -1115,6 +1186,14 @@ class JobView:
         select_for_menu(view, event)
         self.manager.job_menu(self, event)
         return True
+
+    def key_press(self, _view, event):
+        # Delete removes the selected rows, as the menu's Remove does; running transfers stay.
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete) and self.selected():
+            self.manager.remove_jobs(self.selected())
+            self.manager.update_views()
+            return True
+        return False
 
     def verified_cell(self, _column, renderer, model, position, _data):
         job = model[position][len(self.spec.columns)]
@@ -1253,6 +1332,16 @@ class DesktopManager(DesktopFileManager):
     def ask_name(self, title, action, text="", changed_only=False):
         return ask_name(self.window, title, action, text, changed_only)
 
+    def ask_rate_limits(self, download, upload):
+        return ask_rate_limits(self.window, download, upload)
+
+    def show_rate_limit(self):
+        self.rate_toggle.set_active(self.rate_limited)
+        self.rate_toggle.set_tooltip_text(
+            f"Limited to {self.download_limit:,} KB/s down and {self.upload_limit:,} KB/s up. "
+            "Clear and tick again to change." if self.rate_limited
+            else "Limit how fast transfers may go, in each direction")
+
     def connection_strip(self):
         strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
         strip.get_style_context().add_class("connect-strip")
@@ -1302,9 +1391,12 @@ class DesktopManager(DesktopFileManager):
         self.folders_toggle = Gtk.CheckButton(label="Folder tree", active=self.show_folders)
         self.folders_toggle.set_tooltip_text("Show or hide the folder trees (Ctrl+T)")
         self.folders_toggle.connect("toggled", lambda button: self.set_folder_trees(button.get_active()))
+        self.rate_toggle = Gtk.CheckButton(label="Rate limit", active=self.rate_limited)
+        self.rate_toggle.connect("toggled", lambda button: self.choose_rate_limit(button.get_active()))
+        self.show_rate_limit()
         self.cancel_button = button("Cancel", self.cancel_operation, "process-stop-symbolic")
-        for widget in (button("Refresh", self.refresh, "view-refresh-symbolic"), hidden, self.folders_toggle,
-                       self.cancel_button):
+        for widget in (button("Refresh", self.refresh, "view-refresh-symbolic"), self.rate_toggle, hidden,
+                       self.folders_toggle, self.cancel_button):
             actions.pack_start(widget, False, False, 0)
         strip.pack_start(actions, False, False, 0)
         return strip
