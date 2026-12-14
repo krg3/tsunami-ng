@@ -1,17 +1,20 @@
 #!/bin/sh
 # Inside a Fedora, CentOS Stream, Rocky Linux or openSUSE container: build the RPM into /out.
 set -eu
-. /etc/os-release
-case $ID in
+# os-release defines its own VERSION, so read only the ID from it.
+os_id=$(. /etc/os-release; echo "$ID")
+# dnf can settle on a slow mirror; let it measure and fetch in parallel.
+dnfopts="-q -y --setopt=fastestmirror=True --setopt=max_parallel_downloads=10"
+case $os_id in
     opensuse*)
         zypper -q -n install rpm-build gcc make cargo rust python3 glibc-devel-static tar gzip >/dev/null ;;
     fedora)
-        dnf -q -y install rpm-build gcc make cargo rust python3 glibc-static tar gzip >/dev/null ;;
+        dnf $dnfopts install rpm-build gcc make cargo rust python3 glibc-static tar gzip >/dev/null ;;
     *)
         # CentOS Stream and Rocky Linux keep glibc-static in the CRB repository.
-        dnf -q -y install dnf-plugins-core >/dev/null
+        dnf $dnfopts install dnf-plugins-core >/dev/null
         dnf config-manager --set-enabled crb
-        dnf -q -y install rpm-build gcc make cargo rust python3 glibc-static tar gzip >/dev/null ;;
+        dnf $dnfopts install rpm-build gcc make cargo rust python3 glibc-static tar gzip >/dev/null ;;
 esac
 top=$(mktemp -d)
 mkdir -p "$top/SOURCES" "$top/SPECS"

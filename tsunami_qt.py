@@ -9,7 +9,7 @@ from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLD
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
                              delete_prompt, describe_bookmark, list_actions, qt_binding, site_draft, status_text)
-from tsunami_manager import PRIORITIES, file_size, printable
+from tsunami_manager import PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
 if qt_binding() == "PyQt6":
@@ -43,6 +43,25 @@ def icon(name):
     if found.isNull() and theme == "application-menu":
         found = QtGui.QIcon.fromTheme("open-menu")
     return found if not found.isNull() else W.QApplication.style().standardIcon(fallback)
+
+
+FILE_ICONS = {}     # icons by MIME type name, so a long listing looks each type up once
+
+
+def file_icon(entry):
+    """An icon for a file list row: a folder, or the theme's icon for the type the name suggests."""
+    if entry.directory:
+        return icon("folder")
+    mime = QtCore.QMimeDatabase().mimeTypeForFile(entry.name, QtCore.QMimeDatabase.MatchMode.MatchExtension)
+    found = FILE_ICONS.get(mime.name())
+    if found is None:
+        found = QtGui.QIcon.fromTheme(mime.iconName())
+        if found.isNull():
+            found = QtGui.QIcon.fromTheme(mime.genericIconName())
+        if found.isNull():
+            found = icon("file")
+        FILE_ICONS[mime.name()] = found
+    return found
 
 
 def button(text, action, icon_name=None):
@@ -202,9 +221,10 @@ class FileItem(W.QTreeWidgetItem):
 
     def __init__(self, entry):
         super().__init__([printable(entry.name), "" if entry.directory else file_size(entry.size),
-                          "Folder" if entry.directory else "File"])
+                          "Folder" if entry.directory else "File",
+                          "" if entry.name == ".." else modified_time(entry.modified)])
         self.entry = entry
-        self.setIcon(0, icon("folder" if entry.directory else "file"))
+        self.setIcon(0, file_icon(entry))
         self.setToolTip(0, printable(entry.name))
         self.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
@@ -220,6 +240,10 @@ class FileItem(W.QTreeWidgetItem):
             return (rank(mine) < rank(theirs)) == ascending
         if column == 1:
             return (mine.size, mine.name.casefold()) < (theirs.size, theirs.name.casefold())
+        if column == 3:
+            def moment(entry):
+                return float("-inf") if entry.modified is None else entry.modified
+            return (moment(mine), mine.name.casefold()) < (moment(theirs), theirs.name.casefold())
         return (self.text(column).casefold(), mine.name) < (other.text(column).casefold(), theirs.name)
 
 
@@ -262,7 +286,7 @@ class SitePane(W.QWidget):
             row.addWidget(self.path, 1)
             layout.addWidget(bar)
 
-        self.files = tree(["Name", "Size", "Type"])
+        self.files = tree(["Name", "Size", "Type", "Modified"])
         self.files.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.files.setSortingEnabled(True)
         self.files.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
@@ -270,6 +294,7 @@ class SitePane(W.QWidget):
         self.files.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
         self.files.setColumnWidth(1, 92)
         self.files.setColumnWidth(2, 80)
+        self.files.setColumnWidth(3, 130)
         self.files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.files.customContextMenuRequested.connect(self.context_menu)
         self.files.itemActivated.connect(self.open_file)

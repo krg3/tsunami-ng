@@ -42,13 +42,15 @@ class Packet:
         if flags & 2:
             self.take(8)
         permissions = self.number() if flags & 4 else 0
+        modified = None
         if flags & 8:
-            self.take(8)
+            self.number()           # access time
+            modified = self.number()
         if flags & 0x80000000:
             for _ in range(self.number()):
                 self.string()
                 self.string()
-        return permissions, size
+        return permissions, size, modified
 
 
 class DirectoryReader:
@@ -125,12 +127,12 @@ class DirectoryReader:
         if not directory:
             self.remove(path)
             return
-        for name, mode, _ in self.read_directory(os.fsencode(path)):
+        for name, mode, _, _ in self.read_directory(os.fsencode(path)):
             self.delete(f"{path}/{os.fsdecode(name)}", stat.S_ISDIR(mode))
         self.rmdir(path)
 
     def read_directory(self, path):
-        """Return (name, mode, size) for every entry but . and .., as the server reports them."""
+        """Return (name, mode, size, modified) for every entry but . and .., as the server reports them."""
         handle = self.request(self.OPENDIR, string(path), self.HANDLE).string()
         entries = []
         while True:
@@ -140,9 +142,9 @@ class DirectoryReader:
             for _ in range(batch.number()):
                 name = batch.string()
                 batch.string()  # Human-readable long name is server-dependent.
-                mode, size = batch.attributes()
+                mode, size, modified = batch.attributes()
                 if name not in (b"", b".", b"..") and b"/" not in name and b"\0" not in name:
-                    entries.append((name, mode, size))
+                    entries.append((name, mode, size, modified))
         self.request(self.CLOSE, string(handle), self.STATUS)
         return entries
 
@@ -153,8 +155,8 @@ class DirectoryReader:
         canonical = resolved.string()
         if not canonical.startswith(b"/"):
             raise ValueError("SFTP did not return an absolute directory path")
-        entries = [(os.fsdecode(name), size, stat.S_ISDIR(mode))
-                   for name, mode, size in self.read_directory(canonical)
+        entries = [(os.fsdecode(name), size, stat.S_ISDIR(mode), modified)
+                   for name, mode, size, modified in self.read_directory(canonical)
                    if stat.S_ISDIR(mode) or stat.S_ISREG(mode)]
         return os.fsdecode(canonical), entries
 
@@ -184,7 +186,7 @@ def walk_directory(command, path, cancel):
         def visit(relative):
             full = f"{path}/{relative}" if relative else path
             holds = False
-            for name, mode, size in sorted(reader.read_directory(os.fsencode(full))):
+            for name, mode, size, _ in sorted(reader.read_directory(os.fsencode(full))):
                 child = f"{relative}/{os.fsdecode(name)}" if relative else os.fsdecode(name)
                 if stat.S_ISDIR(mode):
                     if not visit(child):

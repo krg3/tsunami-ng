@@ -55,6 +55,7 @@ class FileEntry:
     name: str
     size: int
     directory: bool = False
+    modified: object = None     # seconds since the epoch, or None where the listing has no time
 
 
 GUI_THEMES = ("system", "light", "dark")
@@ -271,6 +272,16 @@ def file_size(size):
         value /= 1024
         unit = next_unit
     return f"{value} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+
+
+def modified_time(timestamp):
+    """A file's last-modified time as shown in the file lists, or "" when it is not known."""
+    if timestamp is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def printable(text):
@@ -918,7 +929,7 @@ class FileManager:
                     except OSError:
                         continue
                     if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
-                        entries.append(FileEntry(item.name, info.st_size, stat.S_ISDIR(info.st_mode)))
+                        entries.append(FileEntry(item.name, info.st_size, stat.S_ISDIR(info.st_mode), info.st_mtime))
         except OSError as error:
             self.log(f"Could not read {directory}: {error}")
             return

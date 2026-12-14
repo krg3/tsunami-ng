@@ -14,7 +14,7 @@ from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLD
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
                              delete_prompt, describe_bookmark, list_actions, site_draft, status_text)
-from tsunami_manager import PRIORITIES, file_size, printable
+from tsunami_manager import PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
 # Colours for each theme, which STYLE refers to by name.
@@ -146,6 +146,25 @@ def scrolled(child):
     window.set_shadow_type(Gtk.ShadowType.IN)
     window.add(child)
     return window
+
+
+FOLDER_ICON = Gio.ThemedIcon.new_from_names(["folder", "folder-symbolic"])
+FILE_ICONS = {}     # icons by content type, so a long listing looks each type up once
+
+
+def file_icon(entry):
+    """An icon for a file list row: a folder, or the theme's icon for the type the name suggests.
+    Only the name is used: remote files cannot be read to tell."""
+    if entry.directory:
+        return FOLDER_ICON
+    content_type, _ = Gio.content_type_guess(entry.name, None)
+    found = FILE_ICONS.get(content_type)
+    if found is None:
+        names = [name for name in Gio.content_type_get_icon(content_type).get_names()
+                 if not name.endswith("-symbolic")]
+        found = FILE_ICONS[content_type] = Gio.ThemedIcon.new_from_names(
+            [*names, "text-x-generic", "text-x-generic-symbolic"])
+    return found
 
 
 def text_column(view, title, index, width=None):
@@ -293,11 +312,13 @@ class SitePane:
             path_bar.pack_start(self.path, True, True, 0)
             self.widget.pack_start(path_bar, False, False, 0)
 
-        files = Gtk.ListStore(str, str, str, str, object, GObject.TYPE_UINT64)
+        # icon, name, size, type, entry, size in bytes, modified, modified as a number for sorting
+        files = Gtk.ListStore(Gio.Icon, str, str, str, object, GObject.TYPE_UINT64, str, GObject.TYPE_DOUBLE)
         self.files = Gtk.TreeView(model=files, enable_search=True, search_column=1)
-        self.icon_column(self.files, "Name", 0, 1).set_sort_column_id(1)
+        self.icon_column(self.files, "Name", 0, 1, "gicon").set_sort_column_id(1)
         text_column(self.files, "Size", 2, 88).set_sort_column_id(5)
         text_column(self.files, "Type", 3, 80).set_sort_column_id(3)
+        text_column(self.files, "Modified", 6, 130).set_sort_column_id(7)
         self.files.set_tooltip_column(1)
         selection = self.files.get_selection()
         selection.set_mode(Gtk.SelectionMode.MULTIPLE)
@@ -331,12 +352,12 @@ class SitePane:
             self.folder_area.set_visible(visible)
 
     @staticmethod
-    def icon_column(view, title, icon_index, name_index):
+    def icon_column(view, title, icon_index, name_index, icon_attribute="icon-name"):
         column = Gtk.TreeViewColumn(title)
         icon = Gtk.CellRendererPixbuf(xpad=5)
         name = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
         column.pack_start(icon, False)
-        column.add_attribute(icon, "icon-name", icon_index)
+        column.add_attribute(icon, icon_attribute, icon_index)
         column.pack_start(name, True)
         column.add_attribute(name, "text", name_index)
         column.set_expand(True)
@@ -371,9 +392,11 @@ class SitePane:
             files = self.files.get_model()
             files.clear()
             for entry in entries:
-                icon = "folder-symbolic" if entry.directory else "text-x-generic-symbolic"
-                row = files.append((icon, printable(entry.name), "" if entry.directory else file_size(entry.size),
-                                    "Folder" if entry.directory else "File", entry, entry.size))
+                modified = "" if entry.name == ".." else modified_time(entry.modified)
+                moment = float("-inf") if entry.modified is None else float(entry.modified)
+                row = files.append((file_icon(entry), printable(entry.name), "" if entry.directory else file_size(entry.size),
+                                    "Folder" if entry.directory else "File", entry, entry.size,
+                                    modified, moment))
                 if entry.name in selected:
                     self.files.get_selection().select_iter(row)
             if not self.shared_files:
@@ -388,12 +411,12 @@ class SitePane:
             return
         node = None
         for directory in [*reversed(path.parents), path]:
-            node = model.append(node, ("folder-symbolic", printable(directory.name or directory)))
+            node = model.append(node, ("folder", printable(directory.name or directory)))
             self.paths[model.get_path(node).to_string()] = directory
         current = model.get_path(node)
         for entry in entries:
             if entry.directory and entry.name != "..":
-                child = model.append(node, ("folder-symbolic", printable(entry.name)))
+                child = model.append(node, ("folder", printable(entry.name)))
                 self.paths[model.get_path(child).to_string()] = path / entry.name
         self.folders.expand_to_path(current)
         self.folders.get_selection().select_path(current)

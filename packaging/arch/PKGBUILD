@@ -14,7 +14,8 @@ optdepends=('python-gobject: GTK desktop interface'
             'python-pyqt6: Qt desktop interface'
             'zstd: compression of large files'
             'lz4: compression of large files')
-options=('!debug')
+# GCC LTO objects from ring's C code cannot be read by Rust's linker.
+options=('!debug' '!lto')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
