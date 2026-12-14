@@ -8,7 +8,8 @@ import sys
 from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
-                             delete_prompt, describe_bookmark, list_actions, qt_binding, site_draft, status_text)
+                             delete_prompt, describe_bookmark, file_rank, list_actions, listing_order,
+                             qt_binding, site_draft, status_text)
 from tsunami_manager import PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
@@ -217,7 +218,7 @@ class Themes:
 
 
 class FileItem(W.QTreeWidgetItem):
-    """A row of a file list, sorted with .. first and folders before files."""
+    """A row of a file list, sorted with .. first and, when chosen, folders before files."""
 
     def __init__(self, entry):
         super().__init__([printable(entry.name), "" if entry.directory else file_size(entry.size),
@@ -233,11 +234,10 @@ class FileItem(W.QTreeWidgetItem):
         column = view.sortColumn() if view else 0
         ascending = view is None or view.header().sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
         mine, theirs = self.entry, other.entry
-
-        def rank(entry):
-            return 0 if entry.name == ".." else 1 if entry.directory else 2
-        if rank(mine) != rank(theirs):
-            return (rank(mine) < rank(theirs)) == ascending
+        folders_first = getattr(view, "folders_first", True)
+        rank, other_rank = file_rank(mine, folders_first), file_rank(theirs, folders_first)
+        if rank != other_rank:
+            return (rank < other_rank) == ascending
         if column == 1:
             return (mine.size, mine.name.casefold()) < (theirs.size, theirs.name.casefold())
         if column == 3:
@@ -342,8 +342,13 @@ class SitePane(W.QWidget):
         self.transfer.setEnabled(can_copy and any(
             item.name != ".." and not (item.directory and manager.direct) for item in self.selected()))
 
-    def show_entries(self, entries, path):
-        if self.entries is not entries or self.current_path != path:
+    def reorder(self):
+        """Show the same listing again, after the folders-before-files choice changes."""
+        if self.entries is not None:
+            self.show_entries(self.entries, self.current_path, force=True)
+
+    def show_entries(self, entries, path, force=False):
+        if force or self.entries is not entries or self.current_path != path:
             same_directory = path == self.current_path
             selected = {entry.name for entry in self.selected()} if same_directory else set()
             # Keep unsent edits in the address field while the same listing refreshes.
@@ -353,7 +358,8 @@ class SitePane(W.QWidget):
             self.files.setUpdatesEnabled(False)
             self.files.setSortingEnabled(False)
             self.files.clear()
-            items = [FileItem(entry) for entry in entries]
+            self.files.folders_first = self.manager.folders_first     # read by FileItem.__lt__
+            items = [FileItem(entry) for entry in listing_order(entries, self.manager.folders_first)]
             self.files.addTopLevelItems(items)
             for item in items:
                 if item.entry.name in selected:
@@ -1120,6 +1126,16 @@ class DesktopManager(DesktopFileManager):
         compress.setToolTip("Files of 10 MiB or more are sent compressed with zstd or lz4 when both "
                             "computers have it and it makes them smaller")
         compress.toggled.connect(self.choose_compress)
+        folders_first = menu.addAction("Sort folders before files")
+        folders_first.setCheckable(True)
+        folders_first.setChecked(self.folders_first)
+        folders_first.setToolTip("Keep folders above files in the file lists, whichever column they are sorted by")
+        folders_first.toggled.connect(self.choose_folders_first)
+        log_beside = menu.addAction("Show activity log beside queue")
+        log_beside.setCheckable(True)
+        log_beside.setChecked(self.log_beside_queue)
+        log_beside.setToolTip("Split the bottom pane: transfer lists on the left, activity log on the right")
+        log_beside.toggled.connect(self.choose_log_beside_queue)
         return menu
 
     def connection_strip(self):
@@ -1201,10 +1217,35 @@ class DesktopManager(DesktopFileManager):
         bar = self.activity.verticalScrollBar()
         bar.valueChanged.connect(self.log_scrolled)
         bar.rangeChanged.connect(lambda *_: self.follow_log())
-        panel.addTab(self.activity, "Activity log")
         panel.currentChanged.connect(lambda index: panel.widget(index) is self.activity and self.follow_log())
         self.panel = panel
-        return panel
+        # The log is a tab beside the transfer lists, or when chosen has a tab widget of its own
+        # to their right, so it keeps the same tab heading either way.
+        self.log_side = W.QTabWidget()
+        self.log_side.setMinimumWidth(220)
+        self.bottom = W.QSplitter(Qt.Orientation.Horizontal)
+        self.bottom.setChildrenCollapsible(False)
+        self.bottom.addWidget(panel)
+        self.bottom.addWidget(self.log_side)
+        self.bottom.setStretchFactor(0, 3)
+        self.bottom.setStretchFactor(1, 2)
+        self.apply_log_layout()
+        return self.bottom
+
+    def apply_log_layout(self):
+        """Put the activity log where log_beside_queue says: its own pane, or a tab."""
+        target = self.log_side if self.log_beside_queue else self.panel
+        if target.indexOf(self.activity) < 0:
+            source = self.panel if target is self.log_side else self.log_side
+            index = source.indexOf(self.activity)
+            if index >= 0:
+                showing_log = source.currentIndex() == index
+                source.removeTab(index)
+                if source is self.panel and showing_log:
+                    self.panel.setCurrentIndex(0)   # the queue, rather than whichever tab is next
+            target.addTab(self.activity, "Activity log")
+        self.log_side.setVisible(self.log_beside_queue)
+        QtCore.QTimer.singleShot(0, self.follow_log)
 
     def log_scrolled(self, value):
         # Follow new lines while the log is scrolled to the end; scrolling up to read stops that

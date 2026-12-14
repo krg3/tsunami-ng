@@ -13,7 +13,8 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLDER_INFO, ICON, PALETTES,
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
-                             delete_prompt, describe_bookmark, list_actions, site_draft, status_text)
+                             delete_prompt, describe_bookmark, file_rank, list_actions, listing_order,
+                             site_draft, status_text)
 from tsunami_manager import PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
@@ -177,9 +178,15 @@ def text_column(view, title, index, width=None):
     return column
 
 
-def autosize_columns(view, columns):
+def autosize_columns(area, view, columns):
     """As in a spreadsheet: double-clicking the divider after a column's heading makes the
-    column as wide as the widest text it holds, heading included."""
+    column as wide as the widest text it holds, heading included. area is the scrolled
+    window holding view.
+
+    The tree view has its own reaction to that double click, which puts the column back to
+    its automatic width; with ellipsized cells that is the narrow default. So the click is
+    caught on area, which sees it before any of the view's own handlers, and claimed there;
+    the width is set again once the click has been handled, in case the view still acted."""
     grip = 6     # pixels either side of a divider that count as on it
 
     def width_needed(column):
@@ -197,23 +204,32 @@ def autosize_columns(view, columns):
         heading = button.get_preferred_width()[1] if button is not None else 0
         return max(heading, widest + 2 * xpad + separator + 8, column.get_min_width())
 
+    def fit(column):
+        column.set_fixed_width(width_needed(column))
+        return False    # as an idle callback, run once
+
     def pressed(gesture, presses, x, y):
-        if presses != 2 or view.convert_widget_to_bin_window_coords(int(x), int(y))[1] >= 0:
-            return      # not a double click, or not on the headings
-        position, _ = view.convert_widget_to_tree_coords(int(x), int(y))
+        if presses != 2:
+            return
+        inside = area.translate_coordinates(view, int(x), int(y))
+        if inside is None or view.convert_widget_to_bin_window_coords(*inside)[1] >= 0:
+            return      # not on the headings
+        position, _ = view.convert_widget_to_tree_coords(*inside)
         for column in columns:
             if column.get_visible() and abs(position - column.get_x_offset() - column.get_width()) <= grip:
-                column.set_fixed_width(width_needed(column))
                 gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                fit(column)
+                GLib.idle_add(fit, column)
                 return
 
-    # Seen before the headings themselves, which swallow every press on a heading that
-    # does not sort, and before the view starts a drag of the divider.
-    gesture = Gtk.GestureMultiPress(widget=view)
+    # On the scrolled window, in the capture phase: seen before the headings, which swallow
+    # every press on a heading that does not sort, and before the view resets the column
+    # or starts a drag of the divider.
+    gesture = Gtk.GestureMultiPress(widget=area)
     gesture.set_button(Gdk.BUTTON_PRIMARY)
     gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
     gesture.connect("pressed", pressed)
-    view.autosize_gesture = gesture     # the view keeps it alive
+    area.autosize_gesture = gesture     # the window keeps it alive
 
 
 def ask_name(parent, title, action, text="", changed_only=False):
@@ -319,6 +335,8 @@ class SitePane:
         text_column(self.files, "Size", 2, 88).set_sort_column_id(5)
         text_column(self.files, "Type", 3, 80).set_sort_column_id(3)
         text_column(self.files, "Modified", 6, 130).set_sort_column_id(7)
+        for sort_column in self.SORT_KEYS:
+            files.set_sort_func(sort_column, self.compare, sort_column)
         self.files.set_tooltip_column(1)
         selection = self.files.get_selection()
         selection.set_mode(Gtk.SelectionMode.MULTIPLE)
@@ -351,6 +369,29 @@ class SitePane:
         if self.folder_area is not None:
             self.folder_area.set_visible(visible)
 
+    # What each sortable column of the file list compares, by its sort column id.
+    SORT_KEYS = {
+        1: lambda entry: entry.name.casefold(),
+        3: lambda entry: not entry.directory,
+        5: lambda entry: entry.size,
+        7: lambda entry: float("-inf") if entry.modified is None else entry.modified,
+    }
+
+    def compare(self, model, first, second, sort_column):
+        """Order two rows by sort_column, keeping .. and (when chosen) folders on top in
+        either direction: GTK reverses whatever this returns for a descending sort."""
+        mine, theirs = model[first][4], model[second][4]
+        folders_first = self.manager.folders_first
+        rank, other_rank = file_rank(mine, folders_first), file_rank(theirs, folders_first)
+        if rank != other_rank:
+            _, order = model.get_sort_column_id()
+            flip = -1 if order == Gtk.SortType.DESCENDING else 1
+            return flip * (-1 if rank < other_rank else 1)
+        key = self.SORT_KEYS[sort_column]
+        a = (key(mine), mine.name.casefold(), mine.name)
+        b = (key(theirs), theirs.name.casefold(), theirs.name)
+        return (a > b) - (a < b)
+
     @staticmethod
     def icon_column(view, title, icon_index, name_index, icon_attribute="icon-name"):
         column = Gtk.TreeViewColumn(title)
@@ -381,8 +422,13 @@ class SitePane:
         self.transfer.set_sensitive(can_copy and any(
             item.name != ".." and not (item.directory and manager.direct) for item in self.selected()))
 
-    def show(self, entries, path):
-        if self.entries is not entries or self.current_path != path:
+    def reorder(self):
+        """Show the same listing again, after the folders-before-files choice changes."""
+        if self.entries is not None:
+            self.show(self.entries, self.current_path, force=True)
+
+    def show(self, entries, path, force=False):
+        if force or self.entries is not entries or self.current_path != path:
             same_directory = path == self.current_path
             selected = {entry.name for entry in self.selected()} if same_directory else set()
             # Keep unsent edits in the address field while the same listing refreshes.
@@ -391,7 +437,7 @@ class SitePane:
             self.entries, self.current_path = entries, path
             files = self.files.get_model()
             files.clear()
-            for entry in entries:
+            for entry in listing_order(entries, self.manager.folders_first):
                 modified = "" if entry.name == ".." else modified_time(entry.modified)
                 moment = float("-inf") if entry.modified is None else float(entry.modified)
                 row = files.append((file_icon(entry), printable(entry.name), "" if entry.directory else file_size(entry.size),
@@ -1052,11 +1098,11 @@ class JobView:
         self.verified_column = columns[spec.verified] if spec.verified >= 0 else None
         if self.verified_column is not None:
             self.verified_column.set_cell_data_func(self.verified_column.get_cells()[0], self.verified_cell)
-        autosize_columns(self.view, columns)
         self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
         self.view.connect("button-press-event", self.button_press)
         self.view.connect("popup-menu", lambda _: manager.job_menu(self, None))
         self.widget = scrolled(self.view)
+        autosize_columns(self.widget, self.view, columns)
         self.rows = self.identities = None
 
     def selected(self):
@@ -1182,6 +1228,14 @@ class DesktopManager(DesktopFileManager):
                                   "computers have it and it makes them smaller")
         compress.connect("toggled", lambda item: self.choose_compress(item.get_active()))
         menu.append(compress)
+        folders_first = Gtk.CheckMenuItem(label="Sort folders before files", active=self.folders_first)
+        folders_first.set_tooltip_text("Keep folders above files in the file lists, whichever column they are sorted by")
+        folders_first.connect("toggled", lambda item: self.choose_folders_first(item.get_active()))
+        menu.append(folders_first)
+        log_beside = Gtk.CheckMenuItem(label="Show activity log beside queue", active=self.log_beside_queue)
+        log_beside.set_tooltip_text("Split the bottom pane: transfer lists on the left, activity log on the right")
+        log_beside.connect("toggled", lambda item: self.choose_log_beside_queue(item.get_active()))
+        menu.append(log_beside)
         menu.show_all()
         settings = Gtk.MenuButton(popup=menu, relief=Gtk.ReliefStyle.NONE, valign=Gtk.Align.CENTER)
         settings.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
@@ -1286,10 +1340,53 @@ class DesktopManager(DesktopFileManager):
         adjustment = log_area.get_vadjustment()
         adjustment.connect("value-changed", self.log_scrolled)
         adjustment.connect("changed", lambda _adjustment: self.follow_log())
-        panel.append_page(log_area, label("Activity log"))
+        self.log_area = log_area
         panel.connect("switch-page", lambda _panel, page, _number: page is log_area and self.follow_log())
         self.panel = panel
-        return panel
+        # The log is a tab beside the transfer lists, or when chosen has a notebook of its own
+        # to their right, so it keeps the same tab heading either way.
+        self.log_side = Gtk.Notebook()
+        self.log_side.set_size_request(220, -1)
+        self.bottom = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True)
+        self.bottom.pack1(panel, resize=True, shrink=False)
+        self.bottom.pack2(self.log_side, resize=True, shrink=False)
+        self.log_side.set_no_show_all(True)     # shown by apply_log_layout when the log is there
+        self.log_split_placed = False
+        self.apply_log_layout()
+        return self.bottom
+
+    def apply_log_layout(self):
+        """Put the activity log where log_beside_queue says: its own pane, or a tab."""
+        area = self.log_area
+        target = self.log_side if self.log_beside_queue else self.panel
+        if area.get_parent() is target:
+            return
+        if area.get_parent() is not None:
+            source = area.get_parent()
+            showing_log = source.get_current_page() == source.page_num(area)
+            source.remove_page(source.page_num(area))
+            if source is self.panel and showing_log:
+                self.panel.set_current_page(0)      # the queue, rather than whichever tab is next
+        target.append_page(area, label("Activity log"))
+        area.show_all()
+        self.log_side.set_visible(self.log_beside_queue)
+        if self.log_beside_queue:
+            self.log_side.show_all()
+            if not self.log_split_placed:
+                # First time beside the queue: give the transfer lists most of the width,
+                # once the pane has one (at start-up the window is not laid out yet).
+                self.log_split_placed = True
+                GLib.timeout_add(50, self.place_log_split)
+        elif self.panel.get_current_page() < 0:
+            self.panel.set_current_page(0)
+        GLib.idle_add(lambda: self.follow_log() and False)
+
+    def place_log_split(self):
+        width = self.bottom.get_allocated_width()
+        if width <= 1:
+            return True     # not laid out yet: look again shortly
+        self.bottom.set_position(int(width * 0.62))
+        return False
 
     def log_scrolled(self, adjustment):
         # Follow new lines while the log is scrolled to the end; scrolling up to read stops that

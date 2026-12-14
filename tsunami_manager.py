@@ -821,6 +821,8 @@ class FileManager:
         self.local_dir = Path.cwd()
         self.show_hidden = False
         self.show_folders = True
+        self.folders_first = True       # desktop file lists keep folders above files, however sorted
+        self.log_beside_queue = False   # desktop: the activity log beside the transfer lists, not a tab
         self.remote_status = "Disconnected"
         self.theme = "classic"          # terminal palette, used by the terminal file manager
         self.gui_theme = "system"       # light or dark, used by the desktop file manager
@@ -843,6 +845,8 @@ class FileManager:
                 self.host, self.username, self.ssh_port = connection.host, connection.username, connection.ssh_port
             self.show_hidden = config.getboolean("panes", "show_hidden", fallback=False)
             self.show_folders = config.getboolean("panes", "show_folders", fallback=True)
+            self.folders_first = config.getboolean("panes", "folders_first", fallback=True)
+            self.log_beside_queue = config.getboolean("panes", "log_beside_queue", fallback=False)
             self.verify = config.getboolean("transfers", "verify", fallback=False)
             self.compress = config.getboolean("transfers", "compress", fallback=True)
             theme = config.get("appearance", "theme", fallback="classic").strip().lower()
@@ -876,7 +880,8 @@ class FileManager:
                                 "username": self.username, "ssh_port": str(self.ssh_port or ""),
                                 "remote_directory": self.remote_directory}
         config["panes"] = {"local_directory": str(self.local_dir), "show_hidden": str(self.show_hidden),
-                           "show_folders": str(self.show_folders)}
+                           "show_folders": str(self.show_folders), "folders_first": str(self.folders_first),
+                           "log_beside_queue": str(self.log_beside_queue)}
         config["appearance"] = {"theme": self.theme, "gui_theme": self.gui_theme, "toolkit": self.toolkit}
         config["transfers"] = {"verify": str(self.verify), "compress": str(self.compress)}
         temporary = None

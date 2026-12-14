@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           tsunami-ng
-Version:        %{?pkg_version}%{!?pkg_version:2.3}
+Version:        %{?pkg_version}%{!?pkg_version:2.6}
 Release:        1%{?dist}
 Summary:        Fast file transfers over encrypted UDP
 License:        GPL-3.0-or-later
@@ -74,6 +74,13 @@ make -f Makefile.tui install DESTDIR=%{buildroot} PYCOMPILE=1
 %{_datadir}/icons/hicolor/512x512/apps/tsunami-ng.png
 
 %changelog
+* Mon Dec 14 2026 krg3 <krg3@users.noreply.github.com> - 2.6-1
+- Desktop file lists: Modified column, sortable; icons by file type
+- Desktop: option to sort folders before files; option to show the activity log beside the queue
+- Desktop: status bar shows the time left for the whole queue
+- GTK: double-clicking a column divider in the transfer lists fits the column again
+- macOS app packaging; servers get the helper built for their machine type
+
 * Thu Dec 10 2026 krg3 <krg3@users.noreply.github.com> - 2.3-1
 - Terminal interface: queue with rates, ETA and actions; confirm quitting with transfers
 - Several sessions to one server at once

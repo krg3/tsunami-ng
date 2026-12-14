@@ -136,6 +136,19 @@ class JobList:
         return jobs
 
 
+def file_rank(entry, folders_first):
+    """Where a file list row goes whatever column it is sorted by: .. first, then folders
+    if they go before files, then the rest."""
+    if entry.name == "..":
+        return 0
+    return 1 if folders_first and entry.directory else 2
+
+
+def listing_order(entries, folders_first):
+    """Entries in the order a file list shows them before any column is chosen to sort by."""
+    return sorted(entries, key=lambda entry: (file_rank(entry, folders_first), entry.name.casefold(), entry.name))
+
+
 def when(timestamp):
     moment = datetime.fromtimestamp(timestamp)
     return moment.strftime("%H:%M:%S" if moment.date() == datetime.now().date() else "%Y-%m-%d %H:%M")
@@ -183,6 +196,30 @@ JOB_LISTS = (
 )
 
 
+def queue_estimate(manager):
+    """What is left of the whole queue, as text such as "12.3 GiB left in the queue, about 4:05
+    at 110.0 MiB/s", or "" when nothing is left. The time uses the speed of what is moving now,
+    or of the last file finished while the next one starts. A paused queue counts only the
+    file it is finishing; folders still being listed add files not yet counted."""
+    active = [job for job in manager.queue if job.status in ("Receiving", "Sending") and not job.entry.directory]
+    waiting = [job for job in manager.queue if job.status == "Queued"] if manager.queue_running else []
+    remaining = (sum(max(0, job.entry.size - job.done) for job in active)
+                 + sum(job.entry.size for job in waiting if not job.entry.directory))
+    unlisted = any(job.entry.directory for job in waiting)
+    if not remaining and not unlisted:
+        return ""
+    rates = [job.rate for job in active if job.rate]
+    rate = sum(rates) if rates else None
+    if rate is None:
+        finished = [job for job in manager.queue if job.status == "Done" and job.average]
+        rate = max(finished, key=lambda job: job.ended).average if finished else None
+    where = "in the queue" if manager.queue_running else "before the queue stops"
+    text = f"{'at least ' if unlisted else ''}{file_size(remaining)} left {where}"
+    if rate and remaining:
+        text += f", about {duration(remaining / rate)} at {transfer_rate(rate)}"
+    return text
+
+
 def status_text(manager, messages):
     queued = sum(job.status == "Queued" for job in manager.queue)
     latest = next((line.message for line in reversed(messages) if not line.detail), "")
@@ -198,16 +235,15 @@ def status_text(manager, messages):
         parts.append(f"{verb} {len(streaming)} small file{'s' * (len(streaming) != 1)} over SSH"
                      + (f": {printable(streaming[0].name)}" if len(streaming) == 1 else ""))
     elif job is not None and not job.entry.directory:
+        # The queue list shows this file's own speed and time left; the estimate below is for everything.
         verb = "Receiving" if job.direction == "Get" else "Sending"
-        live = [f"{verb} {printable(job.name)}: "
-                + (job.note if job.note else f"{job.percent:.0f}% of {file_size(job.entry.size)}")]
-        if job.rate is not None:
-            live.append(transfer_rate(job.rate))
-        if job.eta is not None:
-            live.append(f"{duration(job.eta)} left")
-        parts.append(", ".join(live))
+        parts.append(f"{verb} {printable(job.name)}: "
+                     + (job.note if job.note else f"{job.percent:.0f}% of {file_size(job.entry.size)}"))
     elif latest:
         parts.append(latest)
+    estimate = queue_estimate(manager)
+    if estimate and (job is not None or streaming or manager.queue_state == "running"):
+        parts.append(estimate)
     return "   ·   ".join(parts)
 
 
@@ -338,6 +374,19 @@ class DesktopFileManager(FileManager):
     def cancel_operation(self, stop_queue=True):
         # The queue button can start it again, so cancelling never starts the next file by itself.
         super().cancel_operation(stop_queue)
+
+    def choose_folders_first(self, enabled):
+        if enabled != self.folders_first:
+            self.folders_first, self.config_dirty = enabled, True
+            for view in (self.local_view, self.remote_view):
+                view.reorder()
+        self.save_config()
+
+    def choose_log_beside_queue(self, enabled):
+        if enabled != self.log_beside_queue:
+            self.log_beside_queue, self.config_dirty = enabled, True
+            self.apply_log_layout()
+        self.save_config()
 
     def choose_verify(self, enabled):
         self.set_verify(enabled)
