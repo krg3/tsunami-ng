@@ -11,9 +11,10 @@ root = Path(SPECPATH).resolve().parent.parent
 stage = Path(os.environ["TSUNAMI_NG_STAGE"])
 version = (stage / "VERSION").read_text().strip()
 
+# icons/tsunami-ng.png is left out on purpose: Qt would show it in the Dock while the app
+# runs, in place of the app icon, which macOS draws with its own finish.
 datas = [
     (str(root / "tsunami-ng-gui"), "."),
-    (str(root / "icons" / "tsunami-ng.png"), "icons"),
     (str(root / "LICENSE"), "."),
 ]
 # Linux programs are data to the app: they are only ever uploaded, never run or signed here.

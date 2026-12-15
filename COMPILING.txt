@@ -61,6 +61,12 @@ The transfer protocol
    tolerated up to 30%. On a full link the rate settles within a few
    percent of its capacity with about 2% of blocks sent twice, on long
    round trips too.
+ - A dropout, when nothing arrives for a moment, is not taken for a full
+   path: the rate halves and climbs back to what the path last carried
+   within a few reports. One bad sample never more than halves the rate;
+   a path that has really become slower shows in the next one too. After
+   a second without loss a low rate grows by up to 25% a second, to find
+   out soon when a path gets faster again.
 
  In managed mode (the file managers' own sessions) tsunamid listens on
  loopback only, reached through SSH forwarding, and needs a passphrase of
@@ -76,7 +82,9 @@ The transfer protocol
 
  For testing, the receiver reads TSUNAMI_NG_TEST_DROP (packets to drop
  in a million) and TSUNAMI_NG_TEST_LINK (megabits per second of a
- simulated link with a router queue), and the sender prints its rate
+ simulated link with a router queue; "100,10" alternates between two
+ speeds every five seconds) and TSUNAMI_NG_TEST_OUTAGE ("8000:300" loses
+ everything for 300 ms every 8000 ms), and the sender prints its rate
  decisions when TSUNAMI_NG_DEBUG is set (five a second; every one with
  TSUNAMI_NG_DEBUG=all). TSUNAMI_NG_MAX_RATE, in megabits
  per second, caps the rate of a transfer the receiver starts.

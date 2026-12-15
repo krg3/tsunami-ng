@@ -61,21 +61,16 @@ for machine in $machines; do
     chmod 755 "$stage/remote/$machine/tsunami" "$stage/remote/$machine/tsunamid"
 done
 
+echo "=== Python environment"
+uv venv --quiet --allow-existing --python 3.13 "$build/venv"
+uv pip install --quiet --python "$build/venv/bin/python" -r "$root/packaging/macos/requirements.txt"
+
 echo "=== Icon"
 iconset="$build/tsunami-ng.iconset"
 rm -rf "$iconset"
 mkdir -p "$iconset"
-for size in 16 32 128 256; do
-    sips -z $size $size "$root/icons/tsunami-ng.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    double=$((size * 2))
-    sips -z $double $double "$root/icons/tsunami-ng.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-cp "$root/icons/tsunami-ng.png" "$iconset/icon_512x512.png"
+"$build/venv/bin/python" "$root/packaging/macos/make-icon.py" "$root/icons/tsunami-ng.png" "$iconset"
 iconutil -c icns "$iconset" -o "$stage/tsunami-ng.icns"
-
-echo "=== Python environment"
-uv venv --quiet --allow-existing --python 3.13 "$build/venv"
-uv pip install --quiet --python "$build/venv/bin/python" -r "$root/packaging/macos/requirements.txt"
 
 echo "=== App"
 TSUNAMI_NG_STAGE="$stage" "$build/venv/bin/python" -m PyInstaller --noconfirm --clean \

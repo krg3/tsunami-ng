@@ -21,6 +21,7 @@ use tsunami_ng_engine::crypto::{Cipher, Hello, Keys, HELLO_LEN, PREFIX_PUNCH};
 use tsunami_ng_engine::frame::{closed, read_frame, write_frame, FrameReceiver, FrameSender};
 use tsunami_ng_engine::msg::Msg;
 use tsunami_ng_engine::net::{self, MAX_BURST};
+use tsunami_ng_engine::ranges::Pending;
 use tsunami_ng_engine::{
     block_count, block_len, human_rate, human_size, show, Header, BLOCK_SIZE, DEFAULT_PORT, HEADER_LEN, KIND_DATA,
     KIND_PROBE, KIND_PUNCH, MIN_BLOCK_SIZE, TAG_LEN, VERSION, probe_sizes,
@@ -38,6 +39,12 @@ const GIVE_UP: Duration = Duration::from_secs(60);
 /// How far back the baseline loss is looked for, and the packets a rate decision needs.
 const BASELINE_WINDOW: Duration = Duration::from_secs(10);
 const MIN_SAMPLE: u64 = 300;
+/// Nothing arriving for this long, when at least GAP_PACKETS should have, is a dropout: a
+/// full path loses packets, but goes on delivering the rest.
+const GAP: Duration = Duration::from_millis(60);
+const GAP_PACKETS: f64 = 20.0;
+/// Once this long passes without a decrease, the rate grows by time rather than by sample.
+const SETTLED: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Sample {
@@ -552,8 +559,8 @@ struct Blaster {
     start: u64,
     /// The next block never sent.
     next: u64,
-    /// Ranges to send again, start..end.
-    queue: VecDeque<(u64, u64)>,
+    /// Blocks to send again.
+    queue: Pending,
     rate: f64,
     max_rate: f64,
     /// Doubling the rate quickly until the first loss.
@@ -583,6 +590,14 @@ struct Blaster {
     /// over a couple of round trips: increases never go far past it.
     carried: VecDeque<(Instant, f64)>,
     carried_for: Duration,
+    /// The rate the path last sustained. After a dropout or a sample that looked far worse
+    /// than the path is, the rate climbs back to about this quickly.
+    known: f64,
+    /// How long the receiver has reported nothing arriving, since something last did.
+    silent: Duration,
+    heard: bool,
+    /// When the rate was last cut.
+    cut: Instant,
     debug: bool,
     /// TSUNAMI_NG_DEBUG=all: log every rate decision, not five a second.
     every: bool,
@@ -608,7 +623,7 @@ impl Blaster {
             block_size,
             start,
             next: start,
-            queue: VecDeque::new(),
+            queue: Pending::default(),
             rate: START_RATE.min(max_rate),
             max_rate,
             startup: true,
@@ -624,6 +639,10 @@ impl Blaster {
             startup_before: true,
             carried: VecDeque::new(),
             carried_for: (rtt * 2).max(Duration::from_millis(100)),
+            known: 0.0,
+            silent: Duration::ZERO,
+            heard: false,
+            cut: now,
             debug: std::env::var_os("TSUNAMI_NG_DEBUG").is_some(),
             every: std::env::var_os("TSUNAMI_NG_DEBUG").is_some_and(|v| v == "all"),
             debug_at: now,
@@ -706,7 +725,21 @@ impl Blaster {
             let end = start.saturating_add(count as u64).min(self.next);
             let start = start.max(self.start);
             if start < end {
-                self.queue.push_back((start, end));
+                self.queue.insert(start, end);
+            }
+        }
+        if received_bytes == 0 && arrived == 0 {
+            // Before the first packet the path's own delay is silence too.
+            if self.heard {
+                self.silent += Duration::from_micros(interval_us as u64);
+            }
+        } else {
+            self.heard = true;
+            let silent = std::mem::take(&mut self.silent);
+            let expected = self.rate * silent.as_secs_f64() / (HEADER_LEN + self.block_size + TAG_LEN) as f64;
+            if silent >= GAP && expected >= GAP_PACKETS {
+                self.resume(now, silent, lost);
+                return;
             }
         }
         if self.drain.is_some_and(|until| now < until) {
@@ -725,6 +758,27 @@ impl Blaster {
         if sample.arrived + sample.lost >= MIN_SAMPLE || (sample.interval_us >= 1_000_000 && sample.arrived > 0) {
             let sample = std::mem::take(&mut self.sample);
             self.adjust(now, sample);
+        }
+    }
+
+    /// Packets arrive again after a dropout. What was lost in it, and how little arrived,
+    /// say nothing about what the path carries, so drop the sample. The path may have come
+    /// back slower: carry on at half the rate, from which it soon climbs back if not.
+    fn resume(&mut self, now: Instant, silent: Duration, lost: u32) {
+        self.sample = Sample::default();
+        self.sent_bytes = 0;
+        self.since = now;
+        self.limited = false;
+        self.carried.clear();
+        if lost > 0 {
+            self.rate = (self.rate * 0.5).max(MIN_RATE);
+            (self.drain, self.trigger, self.chained) = (None, None, false);
+        }
+        if self.debug {
+            eprintln!(
+                "{:7.3} rate {:.0} Mbit/s after a dropout of {} ms, {} lost",
+                self.began.elapsed().as_secs_f64(), self.rate * 8e-6, silent.as_millis(), lost
+            );
         }
     }
 
@@ -787,24 +841,48 @@ impl Blaster {
             }
             self.trigger = Some(loss);
             self.chained = drained;
-            self.startup = false;
-            // Just under what the path carried, so its queue drains. A little too much loss
-            // may be chance, so then never below half at a time; a lot means the rate is far
-            // past the path, so go straight down.
+            // Just under what the path carried, so its queue drains. One bad sample may be
+            // chance or a hiccup, so never below half for that; a lot of loss in startup, or
+            // again after a decrease, means the rate is far past the path: go straight down.
             let target = 0.95 * carried;
-            let floor = if loss > baseline + 0.2 { 0.0 } else { self.rate * 0.5 };
+            let straight = loss > baseline + 0.2 && (self.startup || drained);
+            let floor = if straight { 0.0 } else { self.rate * 0.5 };
+            if straight || target >= floor {
+                self.known = carried;
+            }
+            self.startup = false;
+            self.cut = now;
             self.rate = (self.rate * 0.97).min(target.max(floor)).max(MIN_RATE);
             self.drain = Some(now + self.drain_for);
         } else if loss <= baseline + 0.01 + noise && limited {
             // In startup the rate may double each round trip: what arrives now was sent a
             // round trip ago, and twice that is the cap. After it, only a little past what
             // the path is seen to carry. And never far ahead of what actually went out, as
-            // when the disk is the limit.
-            let (factor, headroom) = if self.startup { (1.5, 2.0) } else { (1.02, 1.1) };
+            // when the disk is the limit. Neither may pull the rate down far at once: a
+            // moment's delay looks the same.
+            let goal = 0.95 * self.known;
+            let recovering = !self.startup && self.rate < 0.9 * self.known;
+            let (factor, headroom) = if self.startup {
+                (1.5, 2.0)
+            } else if recovering {
+                ((goal / self.rate).min(1.5), 2.0)
+            } else if now - self.cut > SETTLED && carried >= 0.95 * sent_rate {
+                // Samples take longer the lower the rate. Without this a low rate would
+                // grow slowest, and take minutes to find that the path has got faster.
+                let steps = sample.interval_us as f64 / 40_000.0;
+                let factor = 1.02f64.powf(steps).clamp(1.02, 1.25);
+                (factor, factor.max(1.1))
+            } else {
+                (1.02, 1.1)
+            };
             let seen = self.carried.iter().map(|(_, c)| *c).fold(0.0, f64::max);
+            if !self.startup {
+                self.known = self.known.max(carried.min(self.rate));
+            }
             self.rate = (self.rate * factor)
                 .min(seen * headroom)
                 .min(sent_rate * 2.0)
+                .max(self.rate * 0.8)
                 .min(self.max_rate)
                 .max(MIN_RATE);
         }
@@ -822,12 +900,7 @@ impl Blaster {
         self.chosen.clear();
         let burst = ((self.rate * 0.0005) as usize / (HEADER_LEN + self.block_size + TAG_LEN)).clamp(1, MAX_BURST);
         while self.chosen.len() < burst {
-            let block = if let Some(range) = self.queue.front_mut() {
-                let block = range.0;
-                range.0 += 1;
-                if range.0 >= range.1 {
-                    self.queue.pop_front();
-                }
+            let block = if let Some(block) = self.queue.pop() {
                 self.resent += 1;
                 block
             } else if self.next < self.blocks {
@@ -960,5 +1033,72 @@ impl Blaster {
             // Behind (a slow disk, say): carry on from now rather than burst to catch up.
             self.due = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MBIT: f64 = 125_000.0;
+
+    /// A sender past startup, at this many megabits per second on a path that carries that.
+    fn settled(mbits: f64) -> Blaster {
+        let mut blaster = Blaster::new(1, 1 << 40, 1 << 30, 1400, 0, DEFAULT_MAX_RATE, Duration::from_millis(1));
+        (blaster.startup, blaster.heard) = (false, true);
+        (blaster.rate, blaster.known) = (mbits * MBIT, mbits * MBIT);
+        blaster
+    }
+
+    /// One report of 400 packets sent at the current rate, of which lost were lost.
+    fn report(blaster: &mut Blaster, lost: u32) {
+        blaster.drain = blaster.drain.map(|_| Instant::now());
+        let interval = 400.0 * 1440.0 / blaster.rate;
+        (blaster.limited, blaster.sent_bytes) = (true, 1 << 30);
+        let arrived = 400 - lost;
+        blaster.feedback((interval * 1e6) as u32, arrived as u64 * 1440, arrived, lost, &[]);
+    }
+
+    #[test]
+    fn dropout_costs_little() {
+        let mut blaster = settled(100.0);
+        for _ in 0..15 {
+            blaster.feedback(20_000, 0, 0, 0, &[]);
+        }
+        // Everything sent in those 300 ms is reported lost once packets arrive again.
+        blaster.feedback(20_000, 1440, 1, 2600, &[]);
+        assert!(blaster.rate >= 49.0 * MBIT, "{}", blaster.rate / MBIT);
+        for _ in 0..4 {
+            report(&mut blaster, 0);
+        }
+        assert!(blaster.rate >= 90.0 * MBIT, "{}", blaster.rate / MBIT);
+    }
+
+    #[test]
+    fn stall_without_loss_keeps_the_rate() {
+        let mut blaster = settled(100.0);
+        for _ in 0..15 {
+            blaster.feedback(20_000, 0, 0, 0, &[]);
+        }
+        blaster.feedback(20_000, 400 * 1440, 400, 0, &[]);
+        assert_eq!(blaster.rate, 100.0 * MBIT);
+    }
+
+    #[test]
+    fn one_bad_sample_at_most_halves_the_rate() {
+        let mut blaster = settled(100.0);
+        report(&mut blaster, 380);
+        assert_eq!(blaster.rate, 50.0 * MBIT);
+    }
+
+    #[test]
+    fn slower_path_is_followed_down() {
+        let mut blaster = settled(100.0);
+        for _ in 0..4 {
+            let carried = (10.0 * MBIT / blaster.rate).min(1.0);
+            report(&mut blaster, (400.0 * (1.0 - carried)) as u32);
+        }
+        assert!(blaster.rate < 12.0 * MBIT, "{}", blaster.rate / MBIT);
+        assert!(blaster.known < 12.0 * MBIT, "{}", blaster.known / MBIT);
     }
 }

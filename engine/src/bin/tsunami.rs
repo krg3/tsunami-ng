@@ -88,9 +88,15 @@ fn run(mode: &str, host: &str, port: u16, rest: &[OsString]) -> Result<i32, Stri
     let mut client = Client::connect(host, port, &secret)?;
     client.progress = set("TSUNAMI_NG_PROGRESS").is_some() && !matches!(mode, "--list-files" | "--probe");
     // For testing: drop this many packets in a million, or pass them through a simulated
-    // link of this many megabits per second with a router queue that drops what overflows.
+    // link of this many megabits per second with a router queue that drops what overflows
+    // ("100,10" alternates between two speeds, five seconds each).
     client.drop_ppm = std::env::var("TSUNAMI_NG_TEST_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    client.link_mbits = std::env::var("TSUNAMI_NG_TEST_LINK").ok().and_then(|v| v.parse().ok());
+    client.link_mbits = std::env::var("TSUNAMI_NG_TEST_LINK").ok().and_then(|v| {
+        let (first, second) = v.split_once(',').unwrap_or((&v, &v));
+        Some((first.parse().ok()?, second.parse().ok()?))
+    });
+    // Or lose everything for a while, again and again: "EVERY:FOR", both in milliseconds.
+    client.outage = std::env::var("TSUNAMI_NG_TEST_OUTAGE").ok().and_then(|v| parse_outage(&v));
     let code = match mode {
         "--list-files" => {
             client.send(&Msg::List)?;
@@ -150,7 +156,8 @@ struct Client {
     next_file: u32,
     progress: bool,
     drop_ppm: u32,
-    link_mbits: Option<f64>,
+    link_mbits: Option<(f64, f64)>,
+    outage: Option<(u128, u128)>,
 }
 
 impl Client {
@@ -227,6 +234,7 @@ impl Client {
             progress: false,
             drop_ppm: 0,
             link_mbits: None,
+            outage: None,
         })
     }
 
@@ -472,6 +480,12 @@ impl Client {
             };
             for index in 0..count {
                 let packet = batch.packet(index);
+                if self.outage.is_some_and(|(every, lasts)| {
+                    let at = began.elapsed().as_millis();
+                    at >= every && at % every < lasts
+                }) {
+                    continue;
+                }
                 if self.drop_ppm > 0 && random.below(1_000_000) < self.drop_ppm {
                     continue;
                 }
@@ -493,6 +507,11 @@ impl Client {
                 }
                 if have.get(header.block) {
                     bytes += packet.len() as u64;
+                    // Its number counts too, or loss among repeated blocks would go unseen.
+                    let (head, body) = packet.split_at_mut(HEADER_LEN);
+                    if header.seq > seq_high && cipher.open(file_id, header.seq, head, body).is_some() {
+                        seq_high = header.seq;
+                    }
                     continue;
                 }
                 let (head, body) = packet.split_at_mut(HEADER_LEN);
@@ -840,29 +859,36 @@ impl DiskWriter {
 /// A simulated bottleneck for testing: a queue drained at a fixed rate, which drops
 /// packets that do not fit, as a router does.
 struct Link {
-    rate: f64,
+    rates: (f64, f64),
     queue: f64,
-    limit: f64,
+    began: Instant,
     at: Instant,
 }
 
 impl Link {
-    fn new(mbits: f64) -> Link {
-        let rate = mbits * 125_000.0;
-        // A queue of 20 ms at the link rate, at least 64 KiB.
-        Link { rate, queue: 0.0, limit: (rate * 0.02).max(65536.0), at: Instant::now() }
+    fn new(mbits: (f64, f64)) -> Link {
+        let now = Instant::now();
+        Link { rates: (mbits.0 * 125_000.0, mbits.1 * 125_000.0), queue: 0.0, began: now, at: now }
     }
 
     fn admit(&mut self, bytes: usize) -> bool {
         let now = Instant::now();
-        self.queue = (self.queue - (now - self.at).as_secs_f64() * self.rate).max(0.0);
+        let rate = if (now - self.began).as_secs() / 5 % 2 == 0 { self.rates.0 } else { self.rates.1 };
+        self.queue = (self.queue - (now - self.at).as_secs_f64() * rate).max(0.0);
         self.at = now;
-        if self.queue + bytes as f64 > self.limit {
+        // A queue of 20 ms at the link rate, at least 64 KiB.
+        if self.queue + bytes as f64 > (rate * 0.02).max(65536.0) {
             return false;
         }
         self.queue += bytes as f64;
         true
     }
+}
+
+/// "EVERY:FOR" in milliseconds, for the test option that simulates dropouts.
+fn parse_outage(text: &str) -> Option<(u128, u128)> {
+    let (every, lasts) = text.split_once(':')?;
+    Some((every.parse().ok().filter(|n| *n > 0)?, lasts.parse().ok()?))
 }
 
 /// xorshift, for the test option that drops packets.
@@ -1022,6 +1048,13 @@ mod tests {
         assert_eq!(parse_resume(b""), None);
         assert_eq!(parse_resume(b"30:20"), None);
         assert_eq!(parse_resume(b"0:20"), None);
+    }
+
+    #[test]
+    fn outages() {
+        assert_eq!(parse_outage("5000:300"), Some((5000, 300)));
+        assert_eq!(parse_outage("0:300"), None);
+        assert_eq!(parse_outage("300"), None);
     }
 
     #[test]

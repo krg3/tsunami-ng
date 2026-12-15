@@ -111,6 +111,52 @@ impl Bitmap {
     }
 }
 
+/// Blocks waiting to be sent again, as separate ranges, lowest first. The receiver asks
+/// again for what has not come yet, which may still be waiting here: each block waits once.
+#[derive(Default)]
+pub struct Pending {
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl Pending {
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Add blocks start..end.
+    pub fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&before, &before_end)) = self.ranges.range(..=start).next_back() {
+            if before_end >= end {
+                return;
+            }
+            if before_end >= start {
+                start = before;
+            }
+        }
+        while let Some((&next, &next_end)) = self.ranges.range(start..=end).next() {
+            self.ranges.remove(&next);
+            end = end.max(next_end);
+        }
+        self.ranges.insert(start, end);
+    }
+
+    /// Take the lowest block.
+    pub fn pop(&mut self) -> Option<u64> {
+        let (block, end) = self.ranges.pop_first()?;
+        if block + 1 < end {
+            self.ranges.insert(block + 1, end);
+        }
+        Some(block)
+    }
+}
+
 /// The byte ranges written to a file, kept as the length of the gapless start plus the
 /// separate ranges beyond it.
 pub struct Written {
@@ -161,6 +207,18 @@ impl Written {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_blocks_wait_once() {
+        let mut pending = Pending::default();
+        for (start, end) in [(10, 12), (5, 7), (11, 14), (5, 7), (6, 6), (14, 15), (4, 6), (20, 21), (0, 1), (3, 16)] {
+            pending.insert(start, end);
+        }
+        assert_eq!(pending.len(), 3);
+        let blocks: Vec<u64> = std::iter::from_fn(|| pending.pop()).collect();
+        assert_eq!(blocks, [vec![0], (3..16).collect(), vec![20]].concat());
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn bitmap_tracks_missing() {
