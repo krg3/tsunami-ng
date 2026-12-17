@@ -78,13 +78,7 @@ TSUNAMI_NG_STAGE="$stage" "$build/venv/bin/python" -m PyInstaller --noconfirm --
 rm -rf "$out/Tsunami NG"      # the unbundled copy; the app holds the same files
 
 echo "=== Disk image"
-image="$build/image"
-rm -rf "$image"
-mkdir -p "$image"
-cp -R "$out/Tsunami NG.app" "$image/"
-ln -s /Applications "$image/Applications"
-hdiutil create -quiet -volname "Tsunami NG $version" -srcfolder "$image" -fs HFS+ -format UDZO -ov \
-    "$out/Tsunami-NG-$version-arm64.dmg"
-rm -rf "$image"
+"$root/packaging/macos/make-dmg.sh" "$out/Tsunami NG.app" "$stage/tsunami-ng.icns" \
+    "Tsunami NG $version" "$out/Tsunami-NG-$version-arm64.dmg"
 
 ls -l "$out"
