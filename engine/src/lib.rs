@@ -30,6 +30,18 @@ pub const MAX_BLOCK_SIZE: usize = 16384;
 /// Packet kinds, the first header byte.
 pub const KIND_DATA: u8 = 1;
 pub const KIND_PUNCH: u8 = 2;
+
+/// How often both sides send a packet that only keeps the UDP path open. Firewalls and NAT
+/// forget a quiet path after as little as 30 seconds, and some count outgoing packets only.
+pub const KEEP_OPEN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A packet that says nothing, to open the sending side's own firewall or NAT to what comes
+/// back from the same address. It carries no proof, so whoever receives it ignores it.
+pub fn opener() -> [u8; HEADER_LEN] {
+    let mut packet = [0u8; HEADER_LEN];
+    Header { kind: KIND_PUNCH, file: 0, seq: 0, block: 0 }.write(&mut packet);
+    packet
+}
 pub const KIND_PROBE: u8 = 3;
 
 /// Lines for the file managers, which read them from the receiver's standard error.

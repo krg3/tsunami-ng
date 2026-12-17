@@ -31,7 +31,8 @@ use tsunami_ng_engine::net::{self, RecvBatch};
 use tsunami_ng_engine::ranges::{Bitmap, Written};
 use tsunami_ng_engine::{
     block_count, block_len, human_rate, human_size, Header, BATCH_MARKER, DEFAULT_PORT, HEADER_LEN, KIND_DATA, KIND_PROBE,
-    KIND_PUNCH, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, PROGRESS_MARKER, RESUMED_MARKER, SAVED_MARKER, TAG_LEN, VERSION,
+    KEEP_OPEN, KIND_PUNCH, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, PROGRESS_MARKER, RESUMED_MARKER, SAVED_MARKER, TAG_LEN, VERSION,
+    opener,
 };
 
 const FEEDBACK_EVERY: Duration = Duration::from_millis(20);
@@ -254,8 +255,8 @@ impl Client {
         }
     }
 
-    /// Open the UDP socket to receive on, punching through NAT toward punch_host if the
-    /// server offers to wait for it.
+    /// Open the UDP socket to receive on. If the server offers to wait for it, punch toward
+    /// punch_host, where the server is: that opens a firewall or NAT on this side to it.
     fn open_udp(&mut self, punch_host: Option<String>) -> Result<(), String> {
         // Port 46224 or just above, which firewalls can be opened for.
         let socket = net::bind_udp_near(DEFAULT_PORT).map_err(|e| format!("Could not open a UDP socket: {e}"))?;
@@ -308,7 +309,7 @@ impl Client {
             thread::sleep(Duration::from_millis(5));
         }
         listening.store(false, Ordering::Relaxed);
-        let _ = listener.join();
+        let source = listener.join().ok().flatten();
         let (text, _) = outcome?;
         eprintln!("{text}");
         let largest = largest.load(Ordering::Relaxed);
@@ -323,6 +324,14 @@ impl Client {
         }
         self.send(&Msg::Path { block_size: block_size as u32 })?;
         self.block_size = block_size;
+        if let (true, Some(to)) = (punch_port != 0, source) {
+            // For the rest of the session, data only comes in; see KEEP_OPEN.
+            let socket = socket.try_clone().map_err(|e| e.to_string())?;
+            thread::spawn(move || loop {
+                thread::sleep(KEEP_OPEN);
+                let _ = socket.send_to(&opener(), to);
+            });
+        }
         net::set_timeout(&socket, Duration::from_millis(5)).map_err(|e| e.to_string())?;
         self.socket = Some(socket);
         Ok(())
@@ -603,12 +612,14 @@ impl Client {
     }
 }
 
-/// Note the largest authentic path probe that arrives, until told to stop.
-fn listen_for_probes(socket: UdpSocket, cipher: Cipher, largest: Arc<AtomicUsize>, listening: Arc<AtomicBool>) {
+/// Note the largest authentic path probe that arrives, until told to stop. Returns where
+/// they came from.
+fn listen_for_probes(socket: UdpSocket, cipher: Cipher, largest: Arc<AtomicUsize>, listening: Arc<AtomicBool>) -> Option<SocketAddr> {
     let _ = net::set_timeout(&socket, Duration::from_millis(5));
     let mut buffer = vec![0u8; HEADER_LEN + MAX_BLOCK_SIZE + TAG_LEN];
+    let mut source = None;
     while listening.load(Ordering::Relaxed) {
-        let Ok(length) = socket.recv(&mut buffer) else { continue };
+        let Ok((length, from)) = socket.recv_from(&mut buffer) else { continue };
         let packet = &mut buffer[..length];
         let Some(header) = Header::read(packet) else { continue };
         if header.kind != KIND_PROBE || header.file != 0 || header.block != length as u64 {
@@ -617,12 +628,14 @@ fn listen_for_probes(socket: UdpSocket, cipher: Cipher, largest: Arc<AtomicUsize
         let (head, body) = packet.split_at_mut(HEADER_LEN);
         if cipher.open(0, header.seq, head, body).is_some() {
             largest.fetch_max(length, Ordering::Relaxed);
+            source = Some(from);
         }
     }
+    source
 }
 
-/// Send authenticated punch packets toward the server until told to stop, so a NAT in
-/// front of this machine lets the server's packets back in.
+/// Send authenticated punch packets toward the server until told to stop, so a firewall or
+/// NAT in front of this machine lets the server's packets back in.
 fn punch(socket: UdpSocket, cipher: Cipher, to: SocketAddr, stop: Arc<AtomicBool>) {
     let to = net::reachable(&socket, to);
     let deadline = Instant::now() + Duration::from_secs(5);

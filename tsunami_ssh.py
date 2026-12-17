@@ -140,6 +140,15 @@ def read_output(stream):
     return os.fsdecode(without_progress(stream.read())[-16384:]).strip()
 
 
+# For uploads: the receiver on the server sends UDP out to the machine that SSH came from,
+# which opens the server's own firewall to the data coming back from there. Over IPv6 that
+# address is of no use, as the data travels over IPv4.
+PUNCH_BACK = """
+punch=${SSH_CONNECTION:-}
+punch=${punch%% *}
+case "$punch" in *[!0-9.]*) punch= ;; esac
+"""
+
 # Machine types the macOS app carries Linux programs for, as uname -m names them.
 HELPER_MACHINES = ("x86_64", "aarch64")
 
@@ -513,7 +522,7 @@ class RemoteSession:
         self.provision(self.receiver, client_binary, cancel)
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
-        command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}", request]
+        command = [local_server, "--managed", "--punch-first", "--port=0", f"--upload-receiver={receiver}", request]
         env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
         udp_target = f"Sending UDP to {receiver}"
         with tempfile.TemporaryFile() as errors:
@@ -681,13 +690,13 @@ class RemoteSession:
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tsunami-ng"
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         work = tempfile.mkdtemp(prefix="work.", dir=cache)
-        command = [local_server, "--managed", "--port=0", f"--upload-receiver={receiver}",
+        command = [local_server, "--managed", "--punch-first", "--port=0", f"--upload-receiver={receiver}",
                    f"--managed-dir={work}", *([f"--max-rate={max_rate:g}"] if max_rate else []),
                    *map(str, sources)]
         env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
         # The receiver keeps this shell's process ID, which Cancel uses to stop it mid-file.
-        script = (f'echo "{RECEIVER_MARKER.decode()}$$"\n'
-                  f'TSUNAMI_NG_PROGRESS=1 exec "$HOME/.tsunami-ng/{self.receiver}" '
+        script = (f'echo "{RECEIVER_MARKER.decode()}$$"\n' + PUNCH_BACK +
+                  f'TSUNAMI_NG_PUNCH_HOST="$punch" TSUNAMI_NG_PROGRESS=1 exec "$HOME/.tsunami-ng/{self.receiver}" '
                   f'--receive-batch 127.0.0.1 "$forwarded_port"')
         with tempfile.TemporaryFile() as errors, cleaned(work):
             sender = subprocess.Popen(command, cwd="/", env=env, start_new_session=True,
@@ -731,7 +740,7 @@ class RemoteSession:
     def receive_upload(self, port, request, destination, size, secret, cancel, progress=None):
         name = shlex.quote("./" + destination.name)
         folder = shlex.quote(str(destination.parent))
-        script = f"""
+        script = PUNCH_BACK + f"""
             mkdir -p -- {folder}
             cd {folder}
             if [ -e {name} ] || [ -L {name} ]; then
@@ -758,7 +767,7 @@ class RemoteSession:
             exec 3<&0
             (IFS= read -r unused <&3 || kill -TERM "$$" 2>/dev/null) &
             watcher=$!
-            TSUNAMI_NG_PROGRESS=1 "$HOME/.tsunami-ng/{self.receiver}" \
+            TSUNAMI_NG_PUNCH_HOST="$punch" TSUNAMI_NG_PROGRESS=1 "$HOME/.tsunami-ng/{self.receiver}" \
                 --download-file 127.0.0.1 {port} {shlex.quote(request)} "$stage/download" </dev/null &
             receiver=$!
             wait "$receiver"

@@ -24,7 +24,7 @@ use tsunami_ng_engine::net::{self, MAX_BURST};
 use tsunami_ng_engine::ranges::Pending;
 use tsunami_ng_engine::{
     block_count, block_len, human_rate, human_size, show, Header, BLOCK_SIZE, DEFAULT_PORT, HEADER_LEN, KIND_DATA,
-    KIND_PROBE, KIND_PUNCH, MIN_BLOCK_SIZE, TAG_LEN, VERSION, probe_sizes,
+    KIND_PROBE, KIND_PUNCH, KEEP_OPEN, MIN_BLOCK_SIZE, TAG_LEN, VERSION, opener, probe_sizes,
 };
 
 /// Rates in bytes per second.
@@ -33,6 +33,7 @@ const START_RATE: f64 = 62_500_000.0; // 500 Mbit/s
 const DEFAULT_MAX_RATE: f64 = 5e9; // 40 Gbit/s
 /// How long to wait for a UDP hole punch.
 const PUNCH_WAIT: Duration = Duration::from_secs(3);
+const PUNCH_WAIT_LEAST: Duration = Duration::from_secs(1);
 /// Stop sending when the receiver has been silent this long, and give up after the next.
 const QUIET: Duration = Duration::from_secs(2);
 const GIVE_UP: Duration = Duration::from_secs(60);
@@ -60,6 +61,8 @@ struct Config {
     v6: bool,
     managed: bool,
     punch: bool,
+    /// Whether this side opens the path first; see wait_for_punch.
+    punch_first: bool,
     receiver: Option<IpAddr>,
     managed_dir: Option<Vec<u8>>,
     files: Vec<Vec<u8>>,
@@ -81,7 +84,8 @@ Options:
   --verbose            log each file's progress
   --managed            run for a file manager: print the port, listen on loopback
   --upload-receiver=IP send UDP to this address rather than the client's (managed)
-  --punch              offer UDP hole punching to clients behind NAT (managed)
+  --punch              open the UDP path from both sides, through firewalls and NAT (managed)
+  --punch-first        the same, when this side is the one that may be behind NAT (managed)
   --managed-dir=DIR    also serve the files in DIR (managed)
   --version, --help
 
@@ -101,6 +105,7 @@ fn parse_args() -> Config {
         v6: false,
         managed: false,
         punch: false,
+        punch_first: false,
         receiver: None,
         managed_dir: None,
         files: Vec::new(),
@@ -134,6 +139,7 @@ fn parse_args() -> Config {
             "--v6" => config.v6 = true,
             "--managed" => config.managed = true,
             "--punch" => config.punch = true,
+            "--punch-first" => (config.punch, config.punch_first) = (true, true),
             "--verbose" => config.verbose = true,
             "--upload-receiver" => {
                 config.receiver = Some(value(&mut args).parse().unwrap_or_else(|_| fail("--upload-receiver needs an IP address")))
@@ -334,7 +340,13 @@ enum Stop {
 impl<'a> Session<'a> {
     fn run(&mut self) -> Result<(), String> {
         loop {
-            match self.control.recv() {
+            match self.control.recv_timeout(KEEP_OPEN) {
+                // Between files, for as long as the next one takes to be ready.
+                Err(RecvTimeoutError::Timeout) => {
+                    if let (Some(socket), Some(to)) = (&self.socket, self.destination) {
+                        let _ = socket.send_to(&opener(), to);
+                    }
+                }
                 Ok(Ok(Msg::Hello { udp_port, punch, max_rate })) => self.hello(udp_port, punch, max_rate)?,
                 Ok(Ok(Msg::List)) => self.listing()?,
                 Ok(Ok(Msg::Get { file, name, resume_offset, resume_size })) => {
@@ -392,15 +404,20 @@ impl<'a> Session<'a> {
         let mut destination = None;
         if self.config.punch && punch {
             let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+            if self.config.punch_first {
+                for _ in 0..3 {
+                    let _ = socket.send_to(&opener(), net::reachable(&socket, fallback));
+                }
+            }
             self.send(&Msg::Ready { punch_port: port })?;
-            destination = self.wait_for_punch(&socket);
+            destination = self.wait_for_punch(&socket, fallback);
         } else {
             self.send(&Msg::Ready { punch_port: 0 })?;
         }
         let text = match destination {
             Some(address) => format!("UDP hole punch received; sending to {}", net::plain(address)),
             None if self.config.punch && punch => {
-                format!("No UDP hole punch arrived within {} seconds; sending to {fallback}", PUNCH_WAIT.as_secs())
+                format!("No UDP hole punch arrived within {:.1} seconds; sending to {fallback}", self.punch_wait().as_secs_f64())
             }
             None => format!("Sending UDP to {fallback}"),
         };
@@ -458,12 +475,32 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn wait_for_punch(&self, socket: &UdpSocket) -> Option<SocketAddr> {
+    /// A punch takes a round trip to arrive; allow for a few, as packets get lost.
+    fn punch_wait(&self) -> Duration {
+        (self.rtt * 4).clamp(PUNCH_WAIT_LEAST, PUNCH_WAIT)
+    }
+
+    /// Where the client's punch comes from. Packets go out toward it meanwhile: a firewall
+    /// on this side lets the punch in only once something went out to the same address.
+    ///
+    /// The side that may be behind NAT, the one that SSH came from, must be first to send.
+    /// A NAT that has seen a packet come in for a port it has not given out yet may take the
+    /// port for its own, and give the machine behind it another, which the far side neither
+    /// knows nor lets in. So unless this side is first, give the client's punch the time to
+    /// get out; if nothing here blocks it, it arrives by then and nothing needs to be sent.
+    fn wait_for_punch(&self, socket: &UdpSocket, toward: SocketAddr) -> Option<SocketAddr> {
         let cipher = Cipher::new(&self.keys.punch);
-        let deadline = Instant::now() + PUNCH_WAIT;
+        let deadline = Instant::now() + self.punch_wait();
+        let toward = net::reachable(socket, toward);
+        let head_start = if self.config.punch_first { Duration::ZERO } else { self.rtt * 3 / 2 + Duration::from_millis(50) };
+        let mut next = Instant::now() + head_start.min(self.punch_wait() / 2);
         let mut buffer = [0u8; 256];
-        let _ = net::set_timeout(socket, Duration::from_millis(50));
+        let _ = net::set_timeout(socket, Duration::from_millis(20));
         while Instant::now() < deadline {
+            if Instant::now() >= next {
+                let _ = socket.send_to(&opener(), toward);
+                next = Instant::now() + Duration::from_millis(20);
+            }
             let Ok((length, from)) = socket.recv_from(&mut buffer) else { continue };
             let packet = &mut buffer[..length];
             let Some(header) = Header::read(packet) else { continue };
