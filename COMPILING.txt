@@ -271,6 +271,58 @@ Desktop and terminal file managers
  under ~/.tsunami-ng/logs/ on the SSH host, in a separate upload.* or
  download.* file for each transfer attempt that starts a remote process.
 
+WATCHED FOLDERS
+---------------
+
+ tsunami-ng-watch runs in the background and sends new files in folders you
+ choose to a server, copying or moving them. Set it up once:
+
+   tsunami-ng-watch init           # writes ~/.config/tsunami-ng/watch.conf
+   (fill in watch.conf; it explains every setting)
+   tsunami-ng-watch check          # checks it and logs in to each server
+   tsunami-ng-watch test-notify    # sends an example report
+   tsunami-ng-watch install        # runs it now and at every login
+
+ Run install again after changing the settings. status shows whether it is
+ running and the end of its log, uninstall stops it for good, run keeps it
+ in the terminal, and once sends what is there and exits. In the macOS app
+ it is "/Applications/Tsunami NG.app/Contents/MacOS/tsunami-ng-watch".
+
+ install makes a systemd user service on Linux and a launchd agent on macOS.
+ On Linux it stops when you log out, unless you run loginctl enable-linger.
+ Logging in to the server has to work without a password: use an SSH key
+ that needs no passphrase or is in an agent the service can reach, and log
+ in once by hand so the host key is known. On macOS, watching Desktop,
+ Documents, Downloads or a network share may need permission under System
+ Settings, Privacy & Security.
+
+ With the Python package watchdog, folders on local filesystems are watched
+ for changes, and read in full only every ten minutes in case one was missed.
+ Network shares and other filesystems that do not report changes made
+ elsewhere are read every few seconds instead, as is everything without
+ watchdog. A file is sent once its size and date have stayed the same for
+ ten seconds (a minute for empty files) and no partial file such as
+ NAME.part is beside it. If a program may pause longer than that while
+ writing, let it write under a name starting with a dot and rename the file
+ when it is complete. Links, hidden files and empty folders are not sent.
+
+ Nothing on the server is ever replaced. If a file of the same name is there,
+ the two are compared: the same contents count as delivered, and different
+ ones are both left alone and reported. A moved file is deleted here only
+ after its copy is checked with SHA-256, and only if it has not changed
+ since; subfolders that this empties go too, unless keep_folders = yes.
+ A copied file that changes later is therefore reported, not sent again.
+ Failed files are tried again, after an hour at most, and so is a server that
+ cannot be reached, after ten minutes at most.
+
+ Reports go by email (STARTTLS or TLS, with a password), through the Python
+ package apprise to a phone or chat service, or both. Files that arrive
+ together share a report. Reports that cannot be sent are kept and tried
+ again. watch.conf must be readable only by you if it holds a password.
+
+ The log and the list of files already sent are in
+ ~/.local/state/tsunami-ng-watch.
+
 PACKAGES
 --------
 

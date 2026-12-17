@@ -10,6 +10,9 @@
 #   - zig and cargo-zigbuild, to cross-compile them here. Those link glibc dynamically,
 #     so they run on servers with glibc 2.17 or later (not Alpine).
 #
+# OUT=<folder> puts the results elsewhere; the folder is emptied first. Use it when the app in
+# dist/macos is running.
+#
 # The app is signed ad hoc, which is enough on the Mac that built it. To give it to others,
 # set CODESIGN_IDENTITY to a Developer ID Application identity (and BUNDLE_ID to a reverse
 # domain of yours), then notarize the disk image; see COMPILING.txt.
@@ -17,7 +20,7 @@ set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(cat "$root/packaging/VERSION")
-out="$root/dist/macos"
+out="${OUT:-$root/dist/macos}"
 build="$root/dist/macos-build"
 stage="$build/stage"
 machines="x86_64 aarch64"

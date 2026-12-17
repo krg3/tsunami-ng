@@ -8,6 +8,8 @@ long, fast or lossy links busy where TCP slows down.
 - Transfer queue with priorities, resumable transfers, optional zstd/lz4 compression and
   SHA-256 verification
 - Small files go many at a time through the SSH session
+- `tsunami-ng-watch` sends new files in folders you choose, in the background, with optional
+  reports by email or Apprise
 - Every transfer is encrypted and authenticated (X25519 key exchange, AES-256-GCM)
 
 ## Build and run

@@ -1,3 +1,6 @@
 # Python packages bundled into the macOS app (packaging/macos/build-app.sh).
 PySide6-Essentials>=6.8,<7
 pyinstaller>=6.11,<7
+# For tsunami-ng-watch: changes in folders, and notifications.
+watchdog>=4,<8
+apprise>=1.9,<3

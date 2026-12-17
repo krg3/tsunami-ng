@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Sends new files in watched folders to servers, in the background. See tsunami_watch.py."""
+from tsunami_watch import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

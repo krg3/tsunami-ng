@@ -25,6 +25,8 @@ Requires:       openssh-clients
 Requires:       tar
 Recommends:     zstd
 Suggests:       lz4
+Recommends:     python3-watchdog
+Suggests:       python3-apprise
 %if 0%{?suse_version}
 Recommends:     python3-gobject-Gdk
 Recommends:     typelib-1_0-Gtk-3_0
@@ -66,6 +68,7 @@ make -f Makefile.tui install DESTDIR=%{buildroot} PYCOMPILE=1
 %doc COMPILING.txt
 %{_bindir}/tsunami-ng
 %{_bindir}/tsunami-ng-gui
+%{_bindir}/tsunami-ng-watch
 %{_prefix}/lib/tsunami-ng
 %{_datadir}/applications/tsunami-ng-gui.desktop
 %dir %{_datadir}/icons/hicolor

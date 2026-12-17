@@ -10,8 +10,8 @@ Rules-Requires-Root: no
 Package: tsunami-ng
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, ${python3:Depends}, python3 (>= 3.9), openssh-client, tar
-Recommends: python3-gi, gir1.2-gtk-3.0, zstd
-Suggests: python3-pyqt6 | python3-pyside6.qtwidgets, lz4
+Recommends: python3-gi, gir1.2-gtk-3.0, zstd, python3-watchdog
+Suggests: python3-pyqt6 | python3-pyside6.qtwidgets, lz4, python3-apprise
 Description: fast file transfers over encrypted UDP
  Tsunami NG is a two-pane file manager for moving large files quickly
  between machines. It logs in over SSH, installs its sender or receiver

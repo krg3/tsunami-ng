@@ -7,6 +7,8 @@
 import os
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_all
+
 root = Path(SPECPATH).resolve().parent.parent
 stage = Path(os.environ["TSUNAMI_NG_STAGE"])
 version = (stage / "VERSION").read_text().strip()
@@ -30,10 +32,23 @@ a = Analysis(
     hiddenimports=["tsunami_desktop", "tsunami_manager", "tsunami_qt"],
     excludes=["tkinter", "PyQt6", "gi"],
 )
+# tsunami-ng-watch, a second program in the same app. Apprise finds its services by listing its
+# own folder, so it needs its source files there.
+apprise_datas, apprise_binaries, apprise_imports = collect_all("apprise", include_py_files=True)
+w = Analysis(
+    [str(root / "packaging" / "macos" / "tsunami-ng-watch-mac.py")],
+    pathex=[str(root)],
+    binaries=apprise_binaries,
+    datas=apprise_datas,
+    hiddenimports=apprise_imports + ["watchdog.observers.fsevents"],
+    excludes=["tkinter", "PyQt6", "PySide6", "gi"],
+)
+watch = EXE(PYZ(w.pure), w.scripts, [], exclude_binaries=True, name="tsunami-ng-watch", console=True,
+            target_arch="arm64", codesign_identity=os.environ.get("CODESIGN_IDENTITY") or None)
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Tsunami NG", console=False,
           target_arch="arm64", codesign_identity=os.environ.get("CODESIGN_IDENTITY") or None)
-coll = COLLECT(exe, a.binaries, a.datas, name="Tsunami NG")
+coll = COLLECT(exe, a.binaries, a.datas, watch, w.binaries, w.datas, name="Tsunami NG")
 app = BUNDLE(
     coll,
     name="Tsunami NG.app",
@@ -42,6 +57,7 @@ app = BUNDLE(
     bundle_identifier=os.environ.get("BUNDLE_ID") or "local.tsunami-ng",
     version=version,
     info_plist={
+        "CFBundleExecutable": "Tsunami NG",
         "CFBundleDisplayName": "Tsunami NG",
         "CFBundleShortVersionString": version,
         "LSMinimumSystemVersion": "12.0",

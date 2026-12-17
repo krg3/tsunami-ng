@@ -34,6 +34,7 @@ remote/tsunamid: remote/tsunami
 .PHONY: test
 test:
 	$(CARGO) test --locked --manifest-path engine/Cargo.toml
+	python3 -m unittest discover -s tests
 
 .PHONY: clean
 clean:
@@ -54,13 +55,15 @@ install:
 	install -d $(DESTDIR)$(pkglibdir)/bin $(DESTDIR)$(pkglibdir)/remote \
 		$(DESTDIR)$(pkglibdir)/icons $(DESTDIR)$(bindir)
 	install -m 644 $(python_modules) $(DESTDIR)$(pkglibdir)/
-	install -m 755 tsunami-ng tsunami-ng-gui $(DESTDIR)$(pkglibdir)/
-	sed -i '1s|^#!.*|#!$(PYTHON)|' $(DESTDIR)$(pkglibdir)/tsunami-ng $(DESTDIR)$(pkglibdir)/tsunami-ng-gui
+	install -m 755 tsunami-ng tsunami-ng-gui tsunami-ng-watch $(DESTDIR)$(pkglibdir)/
+	sed -i '1s|^#!.*|#!$(PYTHON)|' $(DESTDIR)$(pkglibdir)/tsunami-ng $(DESTDIR)$(pkglibdir)/tsunami-ng-gui \
+		$(DESTDIR)$(pkglibdir)/tsunami-ng-watch
 	install -m 755 bin/tsunami bin/tsunamid $(DESTDIR)$(pkglibdir)/bin/
 	if [ -f remote/tsunami ]; then install -m 755 remote/tsunami remote/tsunamid $(DESTDIR)$(pkglibdir)/remote/; fi
 	install -m 644 icons/tsunami-ng.png $(DESTDIR)$(pkglibdir)/icons/
 	ln -sf $(pkglibdir)/tsunami-ng $(DESTDIR)$(bindir)/tsunami-ng
 	ln -sf $(pkglibdir)/tsunami-ng-gui $(DESTDIR)$(bindir)/tsunami-ng-gui
+	ln -sf $(pkglibdir)/tsunami-ng-watch $(DESTDIR)$(bindir)/tsunami-ng-watch
 	install -D -m 644 packaging/tsunami-ng-gui.desktop $(DESTDIR)$(datadir)/applications/tsunami-ng-gui.desktop
 	install -D -m 644 icons/tsunami-ng.png $(DESTDIR)$(datadir)/icons/hicolor/512x512/apps/tsunami-ng.png
 	if [ "$(PYCOMPILE)" = 1 ]; then python3 -m compileall -q -d $(pkglibdir) $(DESTDIR)$(pkglibdir); fi

@@ -276,7 +276,7 @@ def duration(seconds):
 
 
 def transfer_rate(bytes_per_second):
-    return f"{file_size(bytes_per_second)}/s" if bytes_per_second is not None else ""
+    return f"{file_size(round(bytes_per_second))}/s" if bytes_per_second is not None else ""
 
 
 def file_size(size):
@@ -2049,18 +2049,14 @@ def handle_termination(signum, frame):
     raise KeyboardInterrupt
 
 
-def launch_options(description, gui=False):
-    parser = argparse.ArgumentParser(description=description)
-    if gui:
-        parser.add_argument("--toolkit", choices=TOOLKITS,
-                            help="desktop interface toolkit (default: the saved choice, else auto, "
-                                 "which picks Qt on KDE Plasma, LXQt and similar desktops)")
+def add_program_options(parser):
     parser.add_argument("--client", help="path to the built tsunami client")
     parser.add_argument("--server-binary", type=Path, help="local Linux tsunamid binary to upload")
     parser.add_argument("--remote-client-binary", type=Path, help="local Linux tsunami receiver to upload")
-    parser.add_argument("--direct", action="store_true",
-                        help="connect directly to an already-running Tsunami server")
-    args = parser.parse_args()
+
+
+def find_programs(parser, args):
+    """The transfer programs: local receiver, local sender, then the sender and receiver to upload."""
     root = Path(__file__).resolve().parent
     # Built by make -f Makefile.tui. Programs of the same name elsewhere on the PATH may
     # be the original Tsunami, whose protocol these do not speak, so they are not used.
@@ -2076,10 +2072,23 @@ def launch_options(description, gui=False):
         parser.error("Build the transfer programs first (make -f Makefile.tui) or supply the client with --client")
     client_binary = (args.remote_client_binary or (static / "tsunami" if (static / "tsunami").is_file()
                                                    else Path(client))).resolve()
+    return str(Path(client).resolve()), local_server, server_binary, client_binary
+
+
+def launch_options(description, gui=False):
+    parser = argparse.ArgumentParser(description=description)
+    if gui:
+        parser.add_argument("--toolkit", choices=TOOLKITS,
+                            help="desktop interface toolkit (default: the saved choice, else auto, "
+                                 "which picks Qt on KDE Plasma, LXQt and similar desktops)")
+    add_program_options(parser)
+    parser.add_argument("--direct", action="store_true",
+                        help="connect directly to an already-running Tsunami server")
+    args = parser.parse_args()
+    client, local_server, server_binary, client_binary = find_programs(parser, args)
     config_dir = Path.home() / ".config" / "tsunami-ng"
     try:
         config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
-    return parser, (str(Path(client).resolve()), config_dir, local_server,
-                    server_binary, client_binary, args.direct)
+    return parser, (client, config_dir, local_server, server_binary, client_binary, args.direct)
