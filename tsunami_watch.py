@@ -21,7 +21,7 @@ import threading
 import time
 
 from tsunami_folders import DEFAULT_IGNORE, Folder, signature
-from tsunami_manager import FileEntry, FileManager, Transfer, add_program_options, duration, find_programs, printable
+from tsunami_manager import FileEntry, FileManager, Transfer, add_program_options, duration, find_programs, printable, start_debug
 from tsunami_notify import REPORTS, SECURITY_PORTS, Apprise, Event, Mail, MailSettings, Notifier, addresses, plural
 from tsunami_profiles import Connection, ServerProfiles, parse_port
 from tsunami_platform import lock as lock_file
@@ -1012,6 +1012,7 @@ def main(argv=None):
     parser.add_argument("--state", type=Path, help="folder for the log and the list of sent files")
     add_program_options(parser)
     args = parser.parse_args(argv)
+    start_debug(args, "watch")
     config = Path(os.path.abspath(args.config.expanduser()))
     state_dir = args.state or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / SERVICE
     state_dir = Path(os.path.abspath(state_dir))

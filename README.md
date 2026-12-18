@@ -25,6 +25,15 @@ make -f Makefile.tui remote     # static copies uploaded to servers
 
 See [COMPILING.txt](COMPILING.txt) for the protocol, options and packaging.
 
+## Debug log
+
+Start with `--debug` (or `--debug=FILE`), or set `TSUNAMI_NG_DEBUG=1`, to write a debug log
+to `~/.config/tsunami-ng/debug.log`. It has every command the app runs, with its exit status
+and its error output when it fails, the traceback of each error, and the SSH login. On
+Windows, use the "Tsunami NG (debug log)" shortcut in the Start menu; the log is
+`%USERPROFILE%\.config\tsunami-ng\debug.log`. Passwords are not written to it, but server
+names, user names and file paths are.
+
 ## License
 
 GPL-3.0-or-later; see [LICENSE](LICENSE).

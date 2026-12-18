@@ -33,6 +33,9 @@ import sys
 import threading
 import time
 
+import tsunami_debug
+from tsunami_debug import log, shorten
+
 WINDOWS = os.name == "nt"
 MASTER_FLAG = "--master-process"
 FROZEN_FLAG = "--tsunami-ng-ssh"        # how a packaged app (PyInstaller) is told to be this
@@ -308,11 +311,14 @@ def run_master(argv):
         transport.set_keepalive(int(options.get("serveraliveinterval") or 15))
         master = Master(transport, values["S"], owner)
     except Failure as error:
+        log.info("Login failed: %s", error)
         print(error, file=sys.stderr, flush=True)
         return 255
     except Exception as error:
+        log.info("Login failed", exc_info=True)
         print(f"ssh: {error}", file=sys.stderr, flush=True)
         return 255
+    log.info("Logged in to %s; serving commands from %s", rest[0], values["S"])
     started.set()
     print("ready", flush=True)
     devnull = os.open(os.devnull, os.O_RDWR)
@@ -408,6 +414,9 @@ class Master:
                 connection.settimeout(None)
                 threading.Thread(target=self.handle, args=(connection,), daemon=True).start()
         finally:
+            log.info("Master stopping: %s", "asked to exit" if self.stopping.is_set() else
+                     "the connection closed" if not self.transport.is_active() else
+                     "the app that started it is gone" if not alive(self.owner) else "the listener failed")
             self.listener.close()
             for listener in self.local_forwards.values():
                 listener.close()
@@ -425,6 +434,8 @@ class Master:
                 connection.close()
                 return
             operation = request.get("op")
+            log.debug("Request %s", {key: value for key, value in request.items() if key != "token"}
+                      if operation != "exec" else "exec")
             if operation == "exec":
                 return self.run(connection, request)
             if operation == "put":
@@ -452,6 +463,7 @@ class Master:
                 reply = {"ok": False, "error": f"Unknown request {operation!r}"}
             send_json(connection, reply)
         except Exception as error:
+            log.info("Request failed", exc_info=True)
             try:
                 send_json(connection, {"ok": False, "error": str(error) or type(error).__name__})
             except OSError:
@@ -459,6 +471,7 @@ class Master:
         connection.close()
 
     def run(self, connection, request):
+        log.debug("Running %s%s", "subsystem " if request.get("subsystem") else "", shorten(request["command"]))
         channel = self.transport.open_session()
         if request.get("subsystem"):
             channel.invoke_subsystem(request["command"])
@@ -503,6 +516,7 @@ class Master:
         for thread in pumps:
             thread.join()
         status = channel.recv_exit_status()
+        log.debug("Command exited with status %s: %s", status, shorten(request["command"], 200))
         try:
             send(EXIT, struct.pack(">i", 255 if status < 0 else status))
         except OSError:
@@ -524,6 +538,7 @@ class Master:
                     stream.write(data)
                     remaining -= len(data)
         except Exception as problem:
+            log.info("Upload to %s failed", request["path"], exc_info=True)
             error = str(problem) or type(problem).__name__
             while remaining:        # take the rest, so the reply is read where expected
                 data = connection.recv(min(remaining, 1 << 20))
@@ -739,11 +754,14 @@ def main(argv):
     else:
         print("usage: tsunami_sshmux.py ssh|sftp ARGUMENTS", file=sys.stderr)
         return 2
+    master = tool == "ssh" and bool(argv) and argv[0] == MASTER_FLAG
+    tsunami_debug.setup(f"{tool} master" if master else tool)
     try:
-        if tool == "ssh" and argv and argv[0] == MASTER_FLAG:
+        if master:
             return run_master(argv[1:])
         return ssh(argv) if tool == "ssh" else sftp(argv)
     except Failure as error:
+        tsunami_debug.log.info("%s failed: %s", tool, error)
         print(error, file=sys.stderr, flush=True)
         return 255
 

@@ -5,7 +5,10 @@ app's own programs and the Linux programs it uploads to servers. PyInstaller bui
 The same executable is also, when asked:
   - tsunami_sshmux, the app's ssh and sftp (Windows' OpenSSH cannot share a login), when
     started as  Tsunami NG.exe --tsunami-ng-ssh ssh|sftp ...;
-  - the password prompt that tsunami_sshmux runs, with TSUNAMI_NG_ASKPASS=1."""
+  - the password prompt that tsunami_sshmux runs, with TSUNAMI_NG_ASKPASS=1.
+
+--debug (or --debug=FILE) writes a debug log, as TSUNAMI_NG_DEBUG=1 does (see tsunami_debug);
+the "Tsunami NG (debug log)" shortcut starts the app with it."""
 import os
 from pathlib import Path
 import runpy
@@ -40,6 +43,17 @@ subprocess.Popen.__init__ = _popen_without_console
 
 # gpgv checks the signature of the programs uploaded to servers; the app carries its own.
 os.environ["PATH"] = os.pathsep.join([str(root / "gpg"), os.environ.get("PATH", "")])
+
+# Started early, so that an error while the app loads is in the debug log too. tsunami_sshmux
+# starts its own.
+if not (len(sys.argv) > 1 and sys.argv[1] == "--tsunami-ng-ssh"):
+    import tsunami_debug
+    role = "askpass" if os.environ.get("TSUNAMI_NG_ASKPASS") == "1" else "gui"
+    requested = [argument for argument in sys.argv[1:] if argument == "--debug" or argument.startswith("--debug=")]
+    if requested:
+        tsunami_debug.enable(requested[-1].partition("=")[2] or None, role)
+    else:
+        tsunami_debug.setup(role)
 
 if len(sys.argv) > 1 and sys.argv[1] == "--tsunami-ng-ssh":
     from tsunami_sshmux import main

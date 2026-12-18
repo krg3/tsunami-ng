@@ -11,6 +11,7 @@ import tempfile
 from threading import Event
 import time
 
+import tsunami_debug
 from tsunami_platform import WINDOWS, TEMP_ROOT, capture, new_group, pread, stop_group, wait_readable
 from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
 from tsunami_release import MANIFEST, PROGRAMS, SIGNATURE, ReleaseError, candidates, check_newer, load_release
@@ -64,6 +65,14 @@ def without_progress(text):
     return b"\n".join(line for line in text.split(b"\n") if not line.startswith(PROGRESS_MARKER))
 
 
+def report(process, output, errors):
+    """A finished command's output, for the debug log: all of it when the command failed."""
+    if tsunami_debug.path():
+        level = tsunami_debug.logging.INFO if process.returncode else tsunami_debug.logging.DEBUG
+        tsunami_debug.log.log(level, "pid %s ended with status %s\n  output: %s\n  errors: %s", process.pid,
+                              process.returncode, tsunami_debug.output(output), tsunami_debug.output(errors))
+
+
 def run_client(args, cancel, *, cwd=None, timeout=None, env=None, input_data=None, progress=None):
     """Run a command and return (stdout, stderr text). If progress is given, it is
     called with (done, total) for each progress line on stderr as it arrives."""
@@ -87,6 +96,7 @@ def run_client(args, cancel, *, cwd=None, timeout=None, env=None, input_data=Non
                     message = "Cancelled" if cancel.is_set() else "Operation timed out"
                     raise RuntimeError(message) from None
         diagnostics = os.fsdecode(errors).strip()
+        report(process, output, diagnostics)
         if process.returncode:
             raise RuntimeError(diagnostics or os.fsdecode(output).strip() or
                                f"{Path(args[0]).name} exited with status {process.returncode}")
@@ -123,6 +133,7 @@ def stream_client(args, cancel, progress, *, cwd=None, timeout=None, env=None):
         errors.extend(without_progress(partial))
         process.wait()
     diagnostics = os.fsdecode(bytes(errors)).strip()
+    report(process, output, diagnostics)
     if process.returncode:
         raise RuntimeError(diagnostics or os.fsdecode(bytes(output)).strip() or
                            f"{Path(args[0]).name} exited with status {process.returncode}")

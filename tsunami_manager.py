@@ -14,12 +14,14 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from threading import Event
 import threading
 import time
 
 from dataclasses import replace
+import tsunami_debug
 from tsunami_compress import (MIN_SIZE, TOOLS, Skipped, choose, compress_local, decompress_local, local_tools,
                               percent)
 from tsunami_profiles import Connection, ServerProfiles, parse_port
@@ -809,6 +811,8 @@ class FileManager:
         # This session's activity; the log file keeps every session's.
         self.messages = deque(maxlen=5000)
         self.message_count = 0          # lines logged so far, so windows can add just the new ones
+        if tsunami_debug.path():
+            self.log(f"Writing a debug log to {tsunami_debug.path()}")
         self.local = Pane([])
         self.remote = Pane([])
         self.queue = []
@@ -938,6 +942,9 @@ class FileManager:
         records = [LogLine(timestamp, printable(message))]
         records.extend(LogLine(timestamp, printable(line), detail=True) for line in details.splitlines())
         self.add_messages(records)
+        # Logged from an except block, the debug log gets the traceback of the error too.
+        tsunami_debug.log.info("%s", "\n".join([str(message), *details.splitlines()]),
+                               exc_info=sys.exc_info()[1] is not None)
         try:
             fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as stream:
@@ -2066,6 +2073,14 @@ def add_program_options(parser):
     parser.add_argument("--client", help="path to the built tsunami client")
     parser.add_argument("--server-binary", type=Path, help="local Linux tsunamid binary to upload")
     parser.add_argument("--remote-client-binary", type=Path, help="local Linux tsunami receiver to upload")
+    parser.add_argument("--debug", nargs="?", const="1", metavar="FILE",
+                        help=f"write a debug log, to FILE or {tsunami_debug.default_path()} "
+                             f"(also: {tsunami_debug.ENV}=1 or  {tsunami_debug.ENV}=FILE in the environment)")
+
+
+def start_debug(args, role):
+    """The debug log, if --debug or TSUNAMI_NG_DEBUG asks for it."""
+    return tsunami_debug.enable(args.debug, role) if args.debug else tsunami_debug.setup(role)
 
 
 def find_programs(parser, args):
@@ -2099,6 +2114,7 @@ def launch_options(description, gui=False):
     parser.add_argument("--direct", action="store_true",
                         help="connect directly to an already-running Tsunami server")
     args = parser.parse_args()
+    start_debug(args, "gui" if gui else "tui")
     client, local_server, server_binary, client_binary = find_programs(parser, args)
     config_dir = Path.home() / ".config" / "tsunami-ng"
     try:

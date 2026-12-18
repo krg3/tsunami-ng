@@ -39,6 +39,7 @@ Source: "{#Source}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs 
 
 [Icons]
 Name: "{autoprograms}\Tsunami NG"; Filename: "{app}\Tsunami NG.exe"
+Name: "{autoprograms}\Tsunami NG (debug log)"; Filename: "{app}\Tsunami NG.exe"; Parameters: "--debug"; Comment: "Tsunami NG, writing a debug log to %USERPROFILE%\.config\tsunami-ng\debug.log"
 Name: "{autodesktop}\Tsunami NG"; Filename: "{app}\Tsunami NG.exe"; Tasks: desktopicon
 
 [Tasks]
