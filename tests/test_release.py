@@ -261,7 +261,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless(shutil.which("bash"), "needs bash")
+@unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs bash on a Unix (on Windows, bash is WSL's)")
 class LoginShell(unittest.TestCase):
     """The server's SSH runs each command with the account's login shell; the scripts are for sh."""
 

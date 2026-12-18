@@ -537,9 +537,13 @@ class SitePane:
             for entry in self.sorted_entries(entries):
                 modified = "" if entry.name == ".." else modified_time(entry.modified)
                 moment = float("-inf") if entry.modified is None else float(entry.modified)
+                # The size and time go as values of their columns' types: a plain Python number
+                # is passed as a 32-bit integer, and sizes of 2 GiB and more do not fit.
                 row = files.insert_with_valuesv(-1, columns, [
                     file_icon(entry), printable(entry.name), "" if entry.directory else file_size(entry.size),
-                    "Folder" if entry.directory else "File", entry, entry.size, modified, moment])
+                    "Folder" if entry.directory else "File", entry,
+                    GObject.Value(GObject.TYPE_UINT64, max(0, entry.size)), modified,
+                    GObject.Value(GObject.TYPE_DOUBLE, moment)])
                 if entry.name in selected:
                     chosen.append(row)
             scrolled_to = self.files.get_vadjustment().get_value() if same_directory else 0
