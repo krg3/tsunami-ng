@@ -161,3 +161,32 @@ def lock(stream, wait=True):
     else:
         import fcntl
         fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def shell_icon(suffix, directory, large, convert):
+    """convert(handle) for the icon Windows' shell shows for files with this suffix (".mkv"), or
+    for a folder; None if there is none. Goes by the name alone: the file need not exist here."""
+    if not WINDOWS:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class FileInfo(ctypes.Structure):
+        _fields_ = [("icon", wintypes.HANDLE), ("index", ctypes.c_int), ("attributes", wintypes.DWORD),
+                    ("display_name", wintypes.WCHAR * 260), ("type_name", wintypes.WCHAR * 80)]
+
+    get_info = ctypes.WinDLL("shell32").SHGetFileInfoW
+    get_info.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.UINT, wintypes.UINT]
+    get_info.restype = ctypes.c_size_t
+    destroy = ctypes.WinDLL("user32").DestroyIcon
+    destroy.argtypes = [wintypes.HANDLE]
+    info = FileInfo()
+    # SHGFI_ICON | SHGFI_USEFILEATTRIBUTES, and SHGFI_SMALLICON unless large
+    flags = 0x100 | 0x10 | (0 if large else 0x1)
+    attributes = 0x10 if directory else 0x80    # FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL
+    if not get_info("name" + suffix, attributes, ctypes.byref(info), ctypes.sizeof(info), flags) or not info.icon:
+        return None
+    try:
+        return convert(info.icon)
+    finally:
+        destroy(info.icon)

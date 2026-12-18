@@ -12,6 +12,7 @@ from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLD
                              delete_prompt, describe_bookmark, find_rows, find_status, list_actions, next_found, sorted_listing,
                              qt_binding, site_draft, status_text)
 from tsunami_manager import MAX_RATE_LIMIT, MIN_RATE_LIMIT, PRIORITIES, file_size, modified_time, printable
+from tsunami_platform import WINDOWS, shell_icon
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
 
 if qt_binding() == "PyQt6":
@@ -39,6 +40,18 @@ ICONS = {
 }
 
 
+def windows_icon(suffix="", directory=False):
+    """Explorer's icon for a file name suffix or a folder, as Windows has no icon theme; a null
+    icon if it gives none."""
+    found = QtGui.QIcon()
+    if hasattr(QtGui.QImage, "fromHICON"):
+        for large in (False, True):     # the large one is for scaled displays
+            image = shell_icon(suffix, directory, large, QtGui.QImage.fromHICON)
+            if image is not None and not image.isNull():
+                found.addPixmap(QtGui.QPixmap.fromImage(image))
+    return found
+
+
 ICON_CACHE = {}     # icons by name, for the style in use: a long listing asks for "folder" thousands of times
 
 
@@ -46,20 +59,29 @@ def icon(name):
     found = ICON_CACHE.get(name)
     if found is None:
         theme, fallback = ICONS[name]
-        found = QtGui.QIcon.fromTheme(theme)
+        found = windows_icon(directory=True) if WINDOWS and name == "folder" else QtGui.QIcon()
+        if found.isNull():
+            found = QtGui.QIcon.fromTheme(theme)
         if found.isNull() and theme == "application-menu":
             found = QtGui.QIcon.fromTheme("open-menu")
         found = ICON_CACHE[name] = found if not found.isNull() else W.QApplication.style().standardIcon(fallback)
     return found
 
 
-FILE_ICONS = {}     # icons by MIME type name, so a long listing looks each type up once
+FILE_ICONS = {}     # icons by MIME type name (on Windows by suffix), so a long listing looks each type up once
 
 
 def file_icon(entry):
     """An icon for a file list row: a folder, or the theme's icon for the type the name suggests."""
     if entry.directory:
         return icon("folder")
+    if WINDOWS:
+        suffix = os.path.splitext(entry.name)[1].lower()
+        found = FILE_ICONS.get(suffix)
+        if found is None:
+            found = windows_icon(suffix)
+            found = FILE_ICONS[suffix] = found if not found.isNull() else icon("file")
+        return found
     mime = QtCore.QMimeDatabase().mimeTypeForFile(entry.name, QtCore.QMimeDatabase.MatchMode.MatchExtension)
     found = FILE_ICONS.get(mime.name())
     if found is None:

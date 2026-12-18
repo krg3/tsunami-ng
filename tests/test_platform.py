@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tsunami_platform import WINDOWS, private_folder
+from tsunami_platform import WINDOWS, private_folder, shell_icon
 
 
 class PrivateFolder(unittest.TestCase):
@@ -33,6 +33,18 @@ class PrivateFolder(unittest.TestCase):
             self.assertTrue(entries)
             for line in entries:                    # each inherited, none of its own
                 self.assertIn(":(I)", line)
+
+
+class ShellIcon(unittest.TestCase):
+    @unittest.skipUnless(WINDOWS, "Windows shell icons")
+    def test_icons_of_files_that_do_not_exist_and_folders(self):
+        for suffix, directory in ((".txt", False), ("", False), (".no-such-type", False), ("", True)):
+            for large in (False, True):
+                self.assertTrue(shell_icon(suffix, directory, large, bool))
+
+    @unittest.skipIf(WINDOWS, "no shell icons elsewhere")
+    def test_none_elsewhere(self):
+        self.assertIsNone(shell_icon(".txt", False, False, bool))
 
 
 if __name__ == "__main__":
