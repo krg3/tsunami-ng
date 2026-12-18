@@ -127,7 +127,7 @@ class Releases(unittest.TestCase):
         names = [other_seven, release.name, "r12-" + "1" * 16, "r3-" + "2" * 16, "u-" + "3" * 16, "logs"]
         self.assertEqual(candidates(release, names), ["r12-" + "1" * 16, release.name, other_seven])
 
-    # The server
+    # The server: its shell runs here, so these need a Unix shell.
 
     def session(self, folder):
         """A RemoteSession whose server is a folder here: its shell runs locally with HOME set."""
@@ -155,6 +155,7 @@ class Releases(unittest.TestCase):
     def builds_on_server(self):
         return sorted(p.name for p in (self.home / ".tsunami-ng").iterdir())
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_empty_server_gets_our_build(self):
         self.setUp_server()
         folder = self.build(7)
@@ -167,6 +168,7 @@ class Releases(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((installed / program).stat().st_mode), 0o700)
         self.assertTrue((installed / "MANIFEST.sig").is_file())
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_older_builds_and_hash_named_copies_are_removed(self):
         self.setUp_server()
         server = self.work / "server-home" / ".tsunami-ng"
@@ -180,6 +182,7 @@ class Releases(unittest.TestCase):
         self.session(release.folder).programs(Event())
         self.assertEqual(self.builds_on_server(), sorted([release.name, "logs", "work.abc"]))
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_newer_signed_build_on_server_is_used(self):
         self.setUp_server()
         newer = self.load(self.build(9))
@@ -190,6 +193,7 @@ class Releases(unittest.TestCase):
         self.assertEqual(self.session(release.folder).programs(Event()), newer.name)
         self.assertEqual(self.builds_on_server(), [newer.name])
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_newer_build_signed_by_another_key_is_replaced(self):
         self.setUp_server()
         server = self.work / "server-home" / ".tsunami-ng"
@@ -202,6 +206,7 @@ class Releases(unittest.TestCase):
         self.assertEqual(self.session(release.folder).programs(Event()), release.name)
         self.assertEqual(self.builds_on_server(), [release.name])
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_newer_build_for_another_machine_is_not_used(self):
         self.setUp_server()
         foreign = self.build(9, machine="sparc64")
@@ -213,6 +218,7 @@ class Releases(unittest.TestCase):
         release = self.load(self.build(7))
         self.assertEqual(self.session(release.folder).programs(Event()), release.name)
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_damaged_copy_is_uploaded_again(self):
         self.setUp_server()
         release = self.load(self.build(7))
@@ -223,6 +229,7 @@ class Releases(unittest.TestCase):
         self.assertEqual(self.session(release.folder).programs(Event()), name)
         self.assertEqual(tsunamid.read_bytes(), (release.folder / "tsunamid").read_bytes())
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_reconnect_only_looks_that_the_build_is_there(self):
         self.setUp_server()
         release = self.load(self.build(7))
@@ -235,6 +242,7 @@ class Releases(unittest.TestCase):
         self.assertEqual(self.session(release.folder).programs(Event()), name)
         self.assertEqual(tsunamid.read_bytes(), (release.folder / "tsunamid").read_bytes())
 
+    @unittest.skipIf(os.name == "nt", "runs a Unix shell as the server")
     def test_text_from_shell_startup_files_is_ignored(self):
         """A server whose ~/.bashrc prints on every command, as some do."""
         self.setUp_server()

@@ -20,6 +20,13 @@ jobs:
           python-version: "3.12"
       - name: Python packages
         run: pip install paramiko
+      - name: GnuPG
+        shell: bash
+        run: |
+          choco install gnupg -y --no-progress
+          for dir in "C:/Program Files/GnuPG/bin" "C:/Program Files (x86)/GnuPG/bin"; do
+            if [ -f "$dir/gpgv.exe" ]; then echo "$dir" >> "$GITHUB_PATH"; fi
+          done
       - name: Engine tests
         run: cargo test --locked --manifest-path engine/Cargo.toml
       - name: Python tests

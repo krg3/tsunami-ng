@@ -17,6 +17,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+if os.name == "nt":
+    raise unittest.SkipTest("tsunami-ng-watch is not part of the Windows app")
+
 import tsunami_folders
 from tsunami_folders import Folder, linux_filesystem, mac_filesystem, signature
 import tsunami_notify
