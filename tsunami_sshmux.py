@@ -519,7 +519,8 @@ class Master:
                 pass
             channel.close()
 
-        threading.Thread(target=feed, daemon=True).start()
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
         pumps = [threading.Thread(target=pump, args=(channel.recv, STDOUT), daemon=True),
                  threading.Thread(target=pump, args=(channel.recv_stderr, STDERR), daemon=True)]
         for thread in pumps:
@@ -530,6 +531,11 @@ class Master:
         log.debug("Command exited with status %s: %s", status, shorten(request["command"], 200))
         try:
             send(EXIT, struct.pack(">i", 255 if status < 0 else status))
+            # Done sending, and then closed only once the command has closed its end (and feed
+            # has seen it go): on Windows, a socket closed while feed still waits on it can
+            # be reset, losing the exit status on its way, and the command then fails (255).
+            connection.shutdown(socket.SHUT_WR)
+            feeder.join(timeout=10)
         except OSError:
             pass
         connection.close()
