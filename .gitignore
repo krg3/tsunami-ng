@@ -1,6 +1,6 @@
 /bin/
 /engine/target/
-/__pycache__/
+__pycache__/
 /remote/
 /dist/
 .DS_Store

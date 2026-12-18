@@ -23,7 +23,14 @@ jobs:
       - name: Engine tests
         run: cargo test --locked --manifest-path engine/Cargo.toml
       - name: Python tests
-        run: python -m unittest discover -s tests -v
+        shell: bash
+        run: |
+          set +e
+          python -m unittest discover -s tests -v > test-output.txt 2>&1
+          status=$?
+          cat test-output.txt
+          python tests/ci_report.py test-output.txt
+          exit $status
 
   installer:
     runs-on: windows-latest
@@ -33,6 +40,7 @@ jobs:
     env:
       # Git Bash would turn arguments such as /DVersion=3.3 into paths.
       MSYS_NO_PATHCONV: "1"
+      BUILD_LOG: ${{ github.workspace }}/build.log
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,20 +49,28 @@ jobs:
         with:
           python-version: "3.12"
       - name: Python packages
-        run: pip install pyinstaller paramiko PySide6 pillow
+        run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
+          pip install pyinstaller paramiko PySide6 pillow
       - name: Transfer programs
-        run: cargo build --release --locked --manifest-path engine/Cargo.toml
+        run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
+          cargo build --release --locked --manifest-path engine/Cargo.toml
       - name: GnuPG and Inno Setup
-        run: choco install gnupg innosetup -y --no-progress
+        run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
+          choco install gnupg innosetup -y --no-progress
       - name: Signed Linux programs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
           gh release download remote-programs -p remote-latest.tar.gz -D downloads
           mkdir -p stage
           tar -xzf downloads/remote-latest.tar.gz -C stage
       - name: Stage
         run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
           mkdir -p stage/bin stage/gpg
           cp engine/target/release/tsunami.exe engine/target/release/tsunamid.exe stage/bin/
           for dir in "/c/Program Files/GnuPG/bin" "/c/Program Files (x86)/GnuPG/bin"; do
@@ -64,13 +80,17 @@ jobs:
           ls stage/gpg
           python -c "from PIL import Image; Image.open('icons/tsunami-ng.png').save('stage/tsunami-ng.ico', sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])"
       - name: Check the signature
-        run: PATH="$PWD/stage/gpg:$PATH" python -I tsunami_release.py check stage/remote
+        run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
+          PATH="$PWD/stage/gpg:$PATH" python -I tsunami_release.py check stage/remote
       - name: PyInstaller
         run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
           TSUNAMI_NG_STAGE="$(cygpath -w "$PWD/stage")" pyinstaller --noconfirm --distpath dist/windows \
             --workpath build/windows packaging/windows/tsunami-ng.spec
       - name: Smoke test
         run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
           app="dist/windows/Tsunami NG/Tsunami NG.exe"
           "$app" --version | tee version.txt
           grep -q "build" version.txt
@@ -78,11 +98,16 @@ jobs:
           grep -q "hostname example.com" resolved.txt
       - name: Installer
         run: |
+          exec > >(tee -a "$BUILD_LOG") 2>&1
           version=$(cat packaging/VERSION)
           build=$(git rev-list --count HEAD)
           "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DVersion=$version" "/DBuild=$build" \
             "/DSource=$(cygpath -w "$PWD/dist/windows/Tsunami NG")" "/DIcon=$(cygpath -w "$PWD/stage/tsunami-ng.ico")" \
             "/DOutput=$(cygpath -w "$PWD/dist/installer")" packaging/windows/tsunami-ng.iss
+      - name: Report a failure
+        if: failure()
+        run: |
+          tail -c 3500 "$BUILD_LOG" | python -c "import sys; t = sys.stdin.read(); print('::error title=Installer build failed::' + t.replace('%', '%25').replace('\r', '').replace('\n', '%0A'))"
       - uses: actions/upload-artifact@v4
         with:
           name: tsunami-ng-windows-x64
