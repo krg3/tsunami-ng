@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           tsunami-ng
-Version:        %{?pkg_version}%{!?pkg_version:3.5}
+Version:        %{?pkg_version}%{!?pkg_version:3.5.1}
 Release:        1%{?dist}
 Summary:        Fast file transfers over encrypted UDP
 License:        GPL-3.0-or-later
