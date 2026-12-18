@@ -1,9 +1,11 @@
 """Read directories and make simple changes over the SFTP v3 subsystem."""
+from collections import deque
 from dataclasses import dataclass, field
 import os
 import stat
 import struct
 import subprocess
+from threading import Lock
 import time
 
 from tsunami_platform import capture, pread, wait_readable
@@ -78,21 +80,39 @@ class DirectoryReader:
                 result.extend(chunk)
         return result
 
-    def exchange(self, kind, payload):
+    def write(self, kind, payload, flush=True):
         body = bytes([kind]) + payload
         self.process.stdin.write(uint(len(body)) + body)
-        self.process.stdin.flush()
+        if flush:
+            self.process.stdin.flush()
+
+    def receive(self):
         length = int.from_bytes(self.read(4), "big")
         if not 1 <= length <= 1024 * 1024:
             raise ValueError("Invalid SFTP packet size")
         packet = Packet(self.read(length))
         return packet.number(1), packet
 
-    def request(self, kind, payload, expected):
+    def exchange(self, kind, payload):
+        self.write(kind, payload)
+        return self.receive()
+
+    def send(self, kind, payload, flush=True):
+        """Send a request without waiting for its answer; returns its ID."""
         self.request_id += 1
-        response, packet = self.exchange(kind, uint(self.request_id) + payload)
-        if packet.number() != self.request_id:
+        self.write(kind, uint(self.request_id) + payload, flush)
+        return self.request_id
+
+    def request(self, kind, payload, expected):
+        request_id = self.send(kind, payload)
+        response, packet = self.receive()
+        if packet.number() != request_id:
             raise ValueError("Unexpected SFTP request ID")
+        return self.answer(kind, response, packet, expected)
+
+    def answer(self, kind, response, packet, expected):
+        """The packet of an answer of the expected kind, None for the end of a listing or a plain
+        success; an error status raises."""
         if response == self.STATUS:
             status = packet.number()
             if (kind == self.READDIR and status == 1) or (expected == self.STATUS and status == 0):
@@ -129,14 +149,30 @@ class DirectoryReader:
             self.delete(f"{path}/{os.fsdecode(name)}", stat.S_ISDIR(mode))
         self.rmdir(path)
 
+    # Reads of a directory kept in flight at once, so that a long listing is not one round
+    # trip to the server per hundred or so names. Servers answer the reads of a handle in
+    # turn, each with the next names, and with the end of the listing once there are none.
+    READ_AHEAD = 16
+
     def read_directory(self, path):
         """Return (name, mode, size, modified) for every entry but . and .., as the server reports them."""
         handle = self.request(self.OPENDIR, string(path), self.HANDLE).string()
-        entries = []
-        while True:
-            batch = self.request(self.READDIR, string(handle), self.NAME)
-            if batch is None:
-                break
+        entries, pending, answers, ended = [], deque(), {}, False
+        while pending or not ended:
+            if not ended and len(pending) < self.READ_AHEAD:
+                while len(pending) < self.READ_AHEAD:
+                    pending.append(self.send(self.READDIR, string(handle), flush=False))
+                self.process.stdin.flush()
+            while pending[0] not in answers:
+                response, packet = self.receive()
+                request_id = packet.number()
+                if request_id not in pending:
+                    raise ValueError("Unexpected SFTP request ID")
+                answers[request_id] = response, packet
+            batch = self.answer(self.READDIR, *answers.pop(pending.popleft()), self.NAME)
+            if batch is None or ended:
+                ended = True
+                continue
             for _ in range(batch.number()):
                 name = batch.string()
                 batch.string()  # Human-readable long name is server-dependent.
@@ -167,13 +203,79 @@ class Tree:
     skipped: list = field(default_factory=list)        # links, devices and the like
 
 
-def list_directory(command, path, cancel, change=None):
-    """List path, after applying change (a callable taking the reader) if given."""
+def list_directory(command, path, cancel, change=None, session=None):
+    """List path, after applying change (a callable taking the reader) if given. With a
+    session (an SftpSession), through it rather than a new SFTP session of its own."""
     def action(reader):
         if change is not None:
             change(reader)
         return reader.list(path)
-    return run_sftp(command, cancel, action)
+    return session.run(cancel, action) if session is not None else run_sftp(command, cancel, action)
+
+
+class SftpSession:
+    """One SFTP session kept open for a connection's listings and changes, so that opening a
+    folder does not start an SFTP command first (on Windows, the app itself as ssh, which
+    takes a good part of a second). One action at a time; after any failure the session is
+    closed, as it may be partway through an answer, and the next action starts another."""
+
+    def __init__(self, command):
+        self.command = command      # the SFTP command, or a callable giving it when first needed
+        self.lock = Lock()
+        self.process = self.reader = self.errors = None
+
+    def run(self, cancel, action):
+        if cancel.is_set():
+            raise RuntimeError("Cancelled")
+        with self.lock:
+            if self.process is not None and self.process.poll() is not None:
+                self.stop()             # it ended while idle: the server closed it, say
+            try:
+                if self.process is None:
+                    self.errors = capture()
+                    command = self.command() if callable(self.command) else self.command
+                    self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, stderr=self.errors)
+                    self.reader = DirectoryReader(self.process, cancel)
+                    self.reader.start()
+                self.reader.cancel = cancel
+                return action(self.reader)
+            except (OSError, RuntimeError, ValueError) as error:
+                diagnostics = self.diagnostics()
+                self.stop()
+                if diagnostics:
+                    raise RuntimeError(f"{error}: {diagnostics}") from error
+                raise
+            except BaseException:
+                self.stop()
+                raise
+
+    def diagnostics(self):
+        try:
+            return os.fsdecode(pread(self.errors, 4096, 0)).strip() if self.errors is not None else ""
+        except OSError:
+            return ""
+
+    def stop(self):
+        process, self.process, self.reader = self.process, None, None
+        if process is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            process.stdout.close()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if self.errors is not None:
+            self.errors.close()
+            self.errors = None
+
+    def close(self):
+        with self.lock:
+            self.stop()
 
 
 def walk_directory(command, path, cancel):

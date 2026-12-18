@@ -252,6 +252,11 @@ class Multiplexer(unittest.TestCase):
         names = {name: (size, is_directory) for name, size, is_directory, _ in entries}
         self.assertEqual(names["file.txt"], (5, False))
         self.assertTrue(names["folder"][1])
+        # Later listings and changes go through the same SFTP session.
+        process = session.sftp.process
+        _, entries = session.make_directory("made", ".", Event())
+        self.assertIn("made", [name for name, *_ in entries])
+        self.assertIs(session.sftp.process, process)
 
     def test_forwarding_both_ways(self):
         from tsunami_ssh import run_client

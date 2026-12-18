@@ -9,7 +9,7 @@ from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLD
                              RATE_SLIDER_STEPS, rate_from_slider, rate_meaning, slider_from_rate,
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
-                             delete_prompt, describe_bookmark, file_rank, list_actions, listing_order,
+                             delete_prompt, describe_bookmark, find_rows, find_status, list_actions, next_found, sorted_listing,
                              qt_binding, site_draft, status_text)
 from tsunami_manager import MAX_RATE_LIMIT, MIN_RATE_LIMIT, PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
@@ -39,12 +39,18 @@ ICONS = {
 }
 
 
+ICON_CACHE = {}     # icons by name, for the style in use: a long listing asks for "folder" thousands of times
+
+
 def icon(name):
-    theme, fallback = ICONS[name]
-    found = QtGui.QIcon.fromTheme(theme)
-    if found.isNull() and theme == "application-menu":
-        found = QtGui.QIcon.fromTheme("open-menu")
-    return found if not found.isNull() else W.QApplication.style().standardIcon(fallback)
+    found = ICON_CACHE.get(name)
+    if found is None:
+        theme, fallback = ICONS[name]
+        found = QtGui.QIcon.fromTheme(theme)
+        if found.isNull() and theme == "application-menu":
+            found = QtGui.QIcon.fromTheme("open-menu")
+        found = ICON_CACHE[name] = found if not found.isNull() else W.QApplication.style().standardIcon(fallback)
+    return found
 
 
 FILE_ICONS = {}     # icons by MIME type name, so a long listing looks each type up once
@@ -202,6 +208,108 @@ def tree(columns, header=True):
     return view
 
 
+class FindBar(QtCore.QObject):
+    """Find as you type in a file list, as in a web browser: / (or Ctrl+F) opens a bar below
+    the list, as does typing a name straight away; the first name holding the text is
+    selected as it is typed. Up and Down (or F3) go between the names found, Enter goes back
+    to the list, Escape closes the bar."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        self.bar = W.QFrame(objectName="findBar")
+        row = W.QHBoxLayout(self.bar)
+        row.setContentsMargins(5, 4, 5, 4)
+        self.entry = line_edit(placeholder="Find in this folder")
+        self.entry.setClearButtonEnabled(True)
+        self.entry.textChanged.connect(lambda _: self.find())
+        self.entry.returnPressed.connect(self.close)
+        self.status = W.QLabel()
+        self.status.setMinimumWidth(80)
+        close = W.QToolButton(text="✕", autoRaise=True, toolTip="Close the find bar (Escape)")
+        close.clicked.connect(self.close)
+        row.addWidget(self.entry, 1)
+        row.addWidget(self.status)
+        row.addWidget(close)
+        self.bar.hide()
+        view.installEventFilter(self)
+        self.entry.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if watched is self.entry:
+            if kind == QtCore.QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+                event.accept()      # Escape closes the bar, not the window's Escape (cancel)
+                return True
+            if kind == QtCore.QEvent.Type.KeyPress:
+                key, shift = event.key(), event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                if key == Qt.Key.Key_Escape:
+                    self.close()
+                elif key == Qt.Key.Key_Down or (key == Qt.Key.Key_F3 and not shift):
+                    self.find_next(1)
+                elif key in (Qt.Key.Key_Up, Qt.Key.Key_F3):
+                    self.find_next(-1)
+                else:
+                    return False
+                return True
+            return False
+        if kind == QtCore.QEvent.Type.KeyPress:
+            if event.matches(QtGui.QKeySequence.StandardKey.Find):
+                self.open("")
+                return True
+            text = event.text()
+            modifiers = event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+                                             | Qt.KeyboardModifier.MetaModifier)
+            if not modifiers and len(text) == 1 and text.isprintable() and not text.isspace():
+                self.open("" if text == "/" else text)
+                return True
+        return False
+
+    def open(self, text):
+        self.bar.show()
+        self.entry.setFocus()
+        if text or not self.entry.text():
+            self.entry.setText(text)
+        else:
+            self.entry.selectAll()      # / again: what was looked for, ready to replace
+        self.find()
+
+    def close(self):
+        if self.bar.isVisible():
+            self.bar.hide()
+            self.view.setFocus()
+
+    def hide(self):
+        self.bar.hide()
+
+    def names(self):
+        return [self.view.topLevelItem(row).text(0) for row in range(self.view.topLevelItemCount())]
+
+    def find(self):
+        found, row = find_rows(self.names(), self.entry.text())
+        if row is not None:
+            self.go_to(row)
+        self.show_found(found, row)
+
+    def find_next(self, step):
+        found, _ = find_rows(self.names(), self.entry.text())
+        current = self.view.currentItem()
+        row = next_found(found, self.view.indexOfTopLevelItem(current) if current is not None else -1, step)
+        if row is not None:
+            self.go_to(row)
+        self.show_found(found, row)
+
+    def show_found(self, found, row):
+        text = self.entry.text()
+        self.status.setText(find_status(found, row) if text else "")
+        self.status.setStyleSheet("color: #d9534f;" if text and not found else "")
+
+    def go_to(self, row):
+        item = self.view.topLevelItem(row)
+        self.view.setCurrentItem(item)      # selects it alone
+        self.view.scrollToItem(item, W.QAbstractItemView.ScrollHint.PositionAtCenter)
+
+
 class ClearOnEmptyClick(QtCore.QObject):
     """Clears a view's selection when the empty space below its rows is clicked."""
     def __init__(self, view):
@@ -250,6 +358,7 @@ class Themes:
             self.app.setPalette(self.palette(colours))
         self.choice = choice
         self.app.setStyleSheet(self.style_sheet(colours))
+        ICON_CACHE.clear()      # the fallback icons come from the style
 
     @staticmethod
     def palette(colours):
@@ -283,7 +392,7 @@ class Themes:
             #connectStrip {{ background: {colours['strip']}; }}
             #panelHeader {{ background: {colours['header']}; }}
             #panelTitle {{ color: {colours['title']}; }}
-            #pathBar {{ background: {colours['path']}; }}
+            #pathBar, #findBar {{ background: {colours['path']}; }}
             #statusText {{ color: {colours['status']}; }}
             QPushButton#primary {{ background: {colours['primary']}; color: {colours['primary_text']};
                                    font-weight: bold; border: none; border-radius: 4px; padding: 6px 14px; }}
@@ -293,7 +402,8 @@ class Themes:
 
 
 class FileItem(W.QTreeWidgetItem):
-    """A row of a file list, sorted with .. first and, when chosen, folders before files."""
+    """A row of a file list. The list is put in order before its rows are made (see
+    SitePane.show_entries), not by the view."""
 
     def __init__(self, entry):
         super().__init__([printable(entry.name), "" if entry.directory else file_size(entry.size),
@@ -303,23 +413,6 @@ class FileItem(W.QTreeWidgetItem):
         self.setIcon(0, file_icon(entry))
         self.setToolTip(0, printable(entry.name))
         self.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-    def __lt__(self, other):
-        view = self.treeWidget()
-        column = view.sortColumn() if view else 0
-        ascending = view is None or view.header().sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-        mine, theirs = self.entry, other.entry
-        folders_first = getattr(view, "folders_first", True)
-        rank, other_rank = file_rank(mine, folders_first), file_rank(theirs, folders_first)
-        if rank != other_rank:
-            return (rank < other_rank) == ascending
-        if column == 1:
-            return (mine.size, mine.name.casefold()) < (theirs.size, theirs.name.casefold())
-        if column == 3:
-            def moment(entry):
-                return float("-inf") if entry.modified is None else entry.modified
-            return (moment(mine), mine.name.casefold()) < (moment(theirs), theirs.name.casefold())
-        return (self.text(column).casefold(), mine.name) < (other.text(column).casefold(), theirs.name)
 
 
 class PathItem(W.QTreeWidgetItem):
@@ -364,8 +457,13 @@ class SitePane(W.QWidget):
         self.files = tree(["Name", "Size", "Type", "Modified"])
         self.files.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
         ClearOnEmptyClick(self.files)
-        self.files.setSortingEnabled(True)
-        self.files.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        # Sorted here, in Python, before the rows are made: the view's own sorting compares
+        # thousands of rows a pair at a time. A click on a heading still flips its arrow.
+        header = self.files.header()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header.sortIndicatorChanged.connect(lambda *_: self.reorder())
         self.files.header().setStretchLastSection(False)
         self.files.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
         self.files.setColumnWidth(1, 92)
@@ -381,9 +479,17 @@ class SitePane(W.QWidget):
             shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
             shortcut.activated.connect(action)
 
+        self.finder = FindBar(self.files)
+        file_area = W.QWidget()
+        column = W.QVBoxLayout(file_area)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.files, 1)
+        column.addWidget(self.finder.bar)
+
         self.folders = None
         if self.shared_files:
-            layout.addWidget(self.files, 1)
+            layout.addWidget(file_area, 1)
         else:
             self.folders = tree([""], header=False)
             self.folders.setRootIsDecorated(True)
@@ -392,7 +498,7 @@ class SitePane(W.QWidget):
             split = W.QSplitter(Qt.Orientation.Vertical)
             split.setChildrenCollapsible(False)
             split.addWidget(self.folders)
-            split.addWidget(self.files)
+            split.addWidget(file_area)
             split.setStretchFactor(1, 1)
             split.setSizes([120, 400])
             layout.addWidget(split, 1)
@@ -423,6 +529,8 @@ class SitePane(W.QWidget):
         if self.entries is not None:
             self.show_entries(self.entries, self.current_path, force=True)
 
+    SORT_KEYS = {0: "name", 1: "size", 2: "type", 3: "modified"}     # by column
+
     def show_entries(self, entries, path, force=False):
         if force or self.entries is not entries or self.current_path != path:
             same_directory = path == self.current_path
@@ -430,21 +538,21 @@ class SitePane(W.QWidget):
             # Keep unsent edits in the address field while the same listing refreshes.
             if self.path is not None and (not same_directory or self.entries is None):
                 self.path.setText(printable(path) if path is not None else "")
+            if not same_directory:
+                self.finder.hide()          # what was looked for was in the folder left
             self.entries, self.current_path = entries, path
+            scrolled_to = self.files.verticalScrollBar().value() if same_directory else 0
             self.files.setUpdatesEnabled(False)
-            self.files.setSortingEnabled(False)
             self.files.clear()
-            self.files.folders_first = self.manager.folders_first     # read by FileItem.__lt__
-            items = [FileItem(entry) for entry in listing_order(entries, self.manager.folders_first)]
+            header = self.files.header()
+            items = [FileItem(entry) for entry in sorted_listing(
+                entries, self.manager.folders_first, self.SORT_KEYS.get(header.sortIndicatorSection()),
+                header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder)]
             self.files.addTopLevelItems(items)
             for item in items:
                 if item.entry.name in selected:
                     item.setSelected(True)
-            if self.files.header().sortIndicatorSection() >= 0:
-                self.files.setSortingEnabled(True)
-            else:
-                self.files.setSortingEnabled(True)
-                self.files.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            self.files.verticalScrollBar().setValue(scrolled_to)
             self.files.setUpdatesEnabled(True)
             if self.folders is not None:
                 self.show_folders(path, entries)

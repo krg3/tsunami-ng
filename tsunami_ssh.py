@@ -15,7 +15,7 @@ import tsunami_debug
 from tsunami_platform import WINDOWS, TEMP_ROOT, capture, new_group, pread, stop_group, wait_readable
 from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
 from tsunami_release import MANIFEST, PROGRAMS, SIGNATURE, ReleaseError, candidates, check_newer, load_release
-from tsunami_sftp import list_directory, walk_directory
+from tsunami_sftp import SftpSession, list_directory, walk_directory
 from tsunami_stream import CHECK_TAR
 
 # The ssh and sftp commands: OpenSSH's own, except on Windows, whose OpenSSH cannot share a
@@ -277,6 +277,7 @@ class RemoteSession:
         self.tools = None       # compression tools the server has, once asked
         self.tar = None         # whether the server has tar for small-file streams, once asked
         self.machine = None     # the server's machine type, once asked (see helper)
+        self.sftp = SftpSession(lambda: self.ssh("sftp", subsystem=True))     # for listings and changes
 
     def authenticate(self, cancel=None, askpass=None):
         command = [*SSH, *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
@@ -310,8 +311,11 @@ class RemoteSession:
                           if line.startswith("hostname ")), self.target.rsplit("@", 1)[-1])
         return self.list(directory, cancel)
 
+    def listing(self, directory, cancel, change=None):
+        return list_directory(None, directory, cancel, change, session=self.sftp)
+
     def list(self, directory, cancel):
-        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel)
+        return self.listing(directory, cancel)
 
     def walk(self, path, cancel):
         return walk_directory(self.ssh("sftp", subsystem=True), path, cancel)
@@ -322,7 +326,7 @@ class RemoteSession:
         return ""
 
     def make_directory(self, path, directory, cancel):
-        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel,
+        return self.listing(directory, cancel,
                               lambda sftp: sftp.mkdir(path))
 
     def delete(self, items, directory, cancel):
@@ -335,10 +339,10 @@ class RemoteSession:
                     if cancel.is_set():
                         raise
                     raise RuntimeError(f"{path}: {error}") from error
-        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel, change)
+        return self.listing(directory, cancel, change)
 
     def rename(self, source, target, directory, cancel):
-        return list_directory(self.ssh("sftp", subsystem=True), directory, cancel,
+        return self.listing(directory, cancel,
                               lambda sftp: sftp.rename(source, target))
 
     # Prints one SHA-256 per path, in order, or "-" for a file that could not be read.
@@ -924,6 +928,7 @@ class RemoteSession:
                 return details
 
     def close(self):
+        self.sftp.close()
         try:
             if Path(self.control).exists():
                 run_client([*SSH, *self.ssh_options, "-S", self.control, "-O", "exit", "--", self.target],

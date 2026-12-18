@@ -151,6 +151,59 @@ def listing_order(entries, folders_first):
     return sorted(entries, key=lambda entry: (file_rank(entry, folders_first), entry.name.casefold(), entry.name))
 
 
+def find_rows(names, text):
+    """Find as you type in a file list of these names, in the order shown: the rows whose
+    names hold text, ignoring case, and the row to go to, the first whose name starts with
+    text if any does (typing "rep" finds report.txt before prepare.txt), else the first found."""
+    needle = text.casefold()
+    if not needle:
+        return [], None
+    found = [row for row, name in enumerate(names) if name != ".." and needle in name.casefold()]
+    first = next((row for row in found if names[row].casefold().startswith(needle)), found[0] if found else None)
+    return found, first
+
+
+def next_found(found, row, step):
+    """The found row after (step 1) or before (step -1) row, round from the end to the start."""
+    if not found:
+        return None
+    if step > 0:
+        return next((other for other in found if other > row), found[0])
+    return next((other for other in reversed(found) if other < row), found[-1])
+
+
+def find_status(found, row):
+    """What the find bar says: where row is among the rows found."""
+    if not found:
+        return "No match"
+    return f"{found.index(row) + 1} of {len(found)}" if row in found else f"{len(found)} found"
+
+
+# What each column of a file list sorts by; names break ties.
+SORT_KEYS = {
+    "name": lambda entry: entry.name.casefold(),
+    "size": lambda entry: entry.size,
+    "type": lambda entry: not entry.directory,
+    "modified": lambda entry: float("-inf") if entry.modified is None else entry.modified,
+}
+
+
+def sorted_listing(entries, folders_first, column=None, descending=False):
+    """Entries in the order of a file list sorted by column (a SORT_KEYS name; None for the
+    listing's own order), keeping .. and (when chosen) folders on top either way. The lists
+    are sorted here rather than by the toolkit, which would compare thousands of rows a pair
+    at a time through Python."""
+    if column is None:
+        return listing_order(entries, folders_first)
+    key = SORT_KEYS[column]
+    ranks = {}
+    for entry in entries:
+        ranks.setdefault(file_rank(entry, folders_first), []).append(entry)
+    return [entry for rank in sorted(ranks)
+            for entry in sorted(ranks[rank], key=lambda entry: (key(entry), entry.name.casefold(), entry.name),
+                                reverse=descending)]
+
+
 # The rate limit sliders run from MIN_RATE_LIMIT to MAX_RATE_LIMIT on a logarithmic scale,
 # so 1 MB/s and 1 GB/s are both easy to pick; this many steps make the whole run.
 RATE_SLIDER_STEPS = 1000

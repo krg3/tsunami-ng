@@ -14,7 +14,7 @@ from tsunami_desktop import (BOOKMARK_FIELDS, BOOKMARK_HINT, DELETE_DETAIL, FOLD
                              RATE_SLIDER_STEPS, rate_from_slider, rate_meaning, slider_from_rate,
                              QUEUE_BUTTON, JOB_LISTS, ROOT_INFO, SITE_FIELDS, SITE_HINT, SITE_RANK,
                              THEME_CHOICES, TOOLKIT_CHOICES, VERIFIED_COLOURS, DesktopFileManager,
-                             delete_prompt, describe_bookmark, file_rank, list_actions, listing_order,
+                             delete_prompt, describe_bookmark, find_rows, find_status, list_actions, next_found, sorted_listing,
                              site_draft, status_text)
 from tsunami_manager import MAX_RATE_LIMIT, MIN_RATE_LIMIT, PRIORITIES, file_size, modified_time, printable
 from tsunami_profiles import Bookmark, Connection, Site, SiteTree, check_name
@@ -34,6 +34,7 @@ window.tsunami { background: @ts_window; color: @ts_text; }
 .tsunami .panel-header { background: @ts_header; padding: 6px 9px; }
 .tsunami .panel-title { color: @ts_title; font-weight: bold; }
 .tsunami .path-bar { background: @ts_path; padding: 5px; }
+.tsunami .find-bar { background: @ts_path; }
 .tsunami .status-bar { color: @ts_status; padding: 5px 12px; }
 .tsunami .profile-list row { padding: 8px 10px; }
 .tsunami button.primary { background: @ts_primary; color: @ts_primary_text; font-weight: bold; }
@@ -177,6 +178,23 @@ def text_column(view, title, index, width=None):
         column.set_min_width(width)
     view.append_column(column)
     return column
+
+
+def fixed_rows(view, widths, columns):
+    """Rows all one height, so that GTK need not measure each of thousands of them (which
+    takes it half a second) before showing a list. That needs every column to be of a fixed
+    width: widths gives each its starting width, keyed as columns gives the columns, either in
+    pixels or as the widest text it is to hold; they can still be dragged wider or narrower,
+    and one set to expand still takes the space left."""
+    for key, column in columns.items():
+        width = widths[key]
+        if isinstance(width, str):
+            text = view.create_pango_layout(width).get_pixel_size()[0]
+            heading = column.get_button().get_preferred_width()[1] if column.get_button() else 0
+            width = max(text + 2 * column.get_cells()[-1].get_padding()[0] + 16, heading, column.get_min_width())
+        column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+        column.set_fixed_width(width)
+    view.set_fixed_height_mode(True)
 
 
 def autosize_columns(area, view, columns):
@@ -398,15 +416,19 @@ class SitePane:
             path_bar.pack_start(self.path, True, True, 0)
             self.widget.pack_start(path_bar, False, False, 0)
 
-        # icon, name, size, type, entry, size in bytes, modified, modified as a number for sorting
-        files = Gtk.ListStore(Gio.Icon, str, str, str, object, GObject.TYPE_UINT64, str, GObject.TYPE_DOUBLE)
-        self.files = Gtk.TreeView(model=files, enable_search=True, search_column=1)
-        self.icon_column(self.files, "Name", 0, 1, "gicon").set_sort_column_id(1)
-        text_column(self.files, "Size", 2, 88).set_sort_column_id(5)
-        text_column(self.files, "Type", 3, 80).set_sort_column_id(3)
-        text_column(self.files, "Modified", 6, 130).set_sort_column_id(7)
-        for sort_column in self.SORT_KEYS:
-            files.set_sort_func(sort_column, self.compare, sort_column)
+        # Typing in the list opens the find bar below it (see find_key) in place of GTK's own search.
+        self.files = Gtk.TreeView(model=Gtk.ListStore(*self.FILE_COLUMNS), enable_search=False)
+        # The list is sorted here, in Python, before it is shown, and not by the tree view: with
+        # thousands of rows, a sort function GTK calls row against row takes a second.
+        self.sort_columns = {1: self.icon_column(self.files, "Name", 0, 1, "gicon"),
+                             5: text_column(self.files, "Size", 2, 88),
+                             3: text_column(self.files, "Type", 3, 80),
+                             7: text_column(self.files, "Modified", 6, 130)}
+        for sort_column, column in self.sort_columns.items():
+            column.set_clickable(True)
+            column.connect("clicked", self.sort_by, sort_column)
+        self.sort_column, self.sort_descending = None, False    # None: folders, then files, by name
+        fixed_rows(self.files, {1: 200, 5: "1023.9 MiB", 3: "Folder", 7: "2000-00-00 00:00"}, self.sort_columns)
         self.files.set_tooltip_column(1)
         selection = self.files.get_selection()
         selection.set_mode(Gtk.SelectionMode.MULTIPLE)
@@ -418,12 +440,13 @@ class SitePane:
         self.menu = None
         file_area = scrolled(self.files)
         file_area.set_min_content_height(115)
+        file_area = self.find_bar(file_area)
 
         if self.shared_files:
             self.widget.pack_start(file_area, True, True, 0)
         else:
             self.folders = Gtk.TreeView(model=Gtk.TreeStore(str, str), headers_visible=False)
-            self.icon_column(self.folders, "", 0, 1)
+            fixed_rows(self.folders, {None: 50}, {None: self.icon_column(self.folders, "", 0, 1)})
             self.folders.connect("row-activated", self.open_folder)
             folder_area = scrolled(self.folders)
             folder_area.set_min_content_height(84)
@@ -439,28 +462,29 @@ class SitePane:
         if self.folder_area is not None:
             self.folder_area.set_visible(visible)
 
-    # What each sortable column of the file list compares, by its sort column id.
-    SORT_KEYS = {
-        1: lambda entry: entry.name.casefold(),
-        3: lambda entry: not entry.directory,
-        5: lambda entry: entry.size,
-        7: lambda entry: float("-inf") if entry.modified is None else entry.modified,
-    }
+    # What each sortable column of the file list sorts by, by the model column it shows.
+    SORT_KEYS = {1: "name", 3: "type", 5: "size", 7: "modified"}
 
-    def compare(self, model, first, second, sort_column):
-        """Order two rows by sort_column, keeping .. and (when chosen) folders on top in
-        either direction: GTK reverses whatever this returns for a descending sort."""
-        mine, theirs = model[first][4], model[second][4]
-        folders_first = self.manager.folders_first
-        rank, other_rank = file_rank(mine, folders_first), file_rank(theirs, folders_first)
-        if rank != other_rank:
-            _, order = model.get_sort_column_id()
-            flip = -1 if order == Gtk.SortType.DESCENDING else 1
-            return flip * (-1 if rank < other_rank else 1)
-        key = self.SORT_KEYS[sort_column]
-        a = (key(mine), mine.name.casefold(), mine.name)
-        b = (key(theirs), theirs.name.casefold(), theirs.name)
-        return (a > b) - (a < b)
+    # icon, name, size, type, entry, size in bytes, modified, modified as a number
+    FILE_COLUMNS = (Gio.Icon, str, str, str, object, GObject.TYPE_UINT64, str, GObject.TYPE_DOUBLE)
+
+    def sort_by(self, column, sort_column):
+        """A click on a heading: sort by that column, or the other way if it already is."""
+        if self.sort_column == sort_column:
+            self.sort_descending = not self.sort_descending
+        else:
+            self.sort_column, self.sort_descending = sort_column, False
+        self.reorder()
+
+    def show_sort_order(self):
+        """The arrow on the heading sorted by, which a new list (set_model) takes away."""
+        for sort_column, column in self.sort_columns.items():
+            column.set_sort_indicator(sort_column == self.sort_column)
+            column.set_sort_order(Gtk.SortType.DESCENDING if self.sort_descending else Gtk.SortType.ASCENDING)
+
+    def sorted_entries(self, entries):
+        return sorted_listing(entries, self.manager.folders_first, self.SORT_KEYS.get(self.sort_column),
+                              self.sort_descending)
 
     @staticmethod
     def icon_column(view, title, icon_index, name_index, icon_attribute="icon-name"):
@@ -504,26 +528,38 @@ class SitePane:
             # Keep unsent edits in the address field while the same listing refreshes.
             if self.path is not None and (not same_directory or self.entries is None):
                 self.path.set_text(printable(path) if path is not None else "")
+            if not same_directory and self.finder.get_visible():
+                self.finder.hide()          # what was looked for was in the folder left
             self.entries, self.current_path = entries, path
-            files = self.files.get_model()
-            files.clear()
-            for entry in listing_order(entries, self.manager.folders_first):
+            # A new list, filled before the view sees it: filling the one on show would have
+            # the view take note of every row as it came.
+            files, columns, chosen = Gtk.ListStore(*self.FILE_COLUMNS), list(range(len(self.FILE_COLUMNS))), []
+            for entry in self.sorted_entries(entries):
                 modified = "" if entry.name == ".." else modified_time(entry.modified)
                 moment = float("-inf") if entry.modified is None else float(entry.modified)
-                row = files.append((file_icon(entry), printable(entry.name), "" if entry.directory else file_size(entry.size),
-                                    "Folder" if entry.directory else "File", entry, entry.size,
-                                    modified, moment))
+                row = files.insert_with_valuesv(-1, columns, [
+                    file_icon(entry), printable(entry.name), "" if entry.directory else file_size(entry.size),
+                    "Folder" if entry.directory else "File", entry, entry.size, modified, moment])
                 if entry.name in selected:
-                    self.files.get_selection().select_iter(row)
+                    chosen.append(row)
+            scrolled_to = self.files.get_vadjustment().get_value() if same_directory else 0
+            self.files.set_model(files)
+            self.show_sort_order()
+            selection = self.files.get_selection()
+            for row in chosen:
+                selection.select_iter(row)
+            if scrolled_to:
+                # Where the list was, once the view has measured the new one.
+                GLib.idle_add(lambda: self.files.get_vadjustment().set_value(scrolled_to) and False)
             if not self.shared_files:
                 self.show_folders(path, entries)
         self.update_controls()
 
     def show_folders(self, path, entries):
-        model = self.folders.get_model()
-        model.clear()
+        model = Gtk.TreeStore(str, str)        # filled, as the file list is, before it is shown
         self.paths.clear()
         if path is None:
+            self.folders.set_model(model)
             return
         node = None
         for directory in [*reversed(path.parents), path]:
@@ -532,8 +568,9 @@ class SitePane:
         current = model.get_path(node)
         for entry in entries:
             if entry.directory and entry.name != "..":
-                child = model.append(node, ("folder", printable(entry.name)))
+                child = model.insert_with_values(node, -1, [0, 1], ["folder", printable(entry.name)])
                 self.paths[model.get_path(child).to_string()] = path / entry.name
+        self.folders.set_model(model)
         self.folders.expand_to_path(current)
         self.folders.get_selection().select_path(current)
         self.folders.scroll_to_cell(current, None, False, 0, 0)
@@ -576,7 +613,108 @@ class SitePane:
         if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
             self.delete()
             return True
+        return self.find_key(event)
+
+    # Find as you type, as in a web browser: / (or Ctrl+F) opens a bar below the list, as does
+    # typing a name straight away; the first name holding the text is selected as it is typed.
+
+    def find_bar(self, file_area):
+        """The list's area with the find bar, hidden until wanted, below the list."""
+        self.finder = Gtk.Box(spacing=6)
+        self.finder.get_style_context().add_class("find-bar")
+        self.finder.set_border_width(4)
+        self.find_entry = Gtk.SearchEntry(placeholder_text="Find in this folder")
+        self.find_entry.connect("changed", lambda _: self.find())
+        self.find_entry.connect("activate", lambda _: self.close_find())
+        self.find_entry.connect("stop-search", lambda _: self.close_find())
+        self.find_entry.connect("next-match", lambda _: self.find_next(1))
+        self.find_entry.connect("previous-match", lambda _: self.find_next(-1))
+        self.find_entry.connect("key-press-event", self.find_entry_key)
+        self.find_label = Gtk.Label(xalign=0)
+        self.find_label.set_width_chars(12)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        close.set_relief(Gtk.ReliefStyle.NONE)
+        close.set_tooltip_text("Close the find bar (Escape)")
+        close.connect("clicked", lambda _: self.close_find())
+        self.finder.pack_start(self.find_entry, True, True, 0)
+        self.finder.pack_start(self.find_label, False, False, 0)
+        self.finder.pack_start(close, False, False, 0)
+        for child in self.finder.get_children():
+            child.show()
+        self.finder.set_no_show_all(True)   # shown when wanted, not by the window's show_all
+        area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        area.pack_start(file_area, True, True, 0)
+        area.pack_start(self.finder, False, False, 0)
+        return area
+
+    def find_key(self, event):
+        """A key pressed in the list: / or Ctrl+F opens the find bar, and so does a character,
+        which starts what is looked for."""
+        modifiers = event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
+                                   | Gdk.ModifierType.SUPER_MASK)
+        if modifiers == Gdk.ModifierType.CONTROL_MASK and event.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.open_find("")
+            return True
+        character = chr(Gdk.keyval_to_unicode(event.keyval) or 0)
+        if modifiers or not character.isprintable() or character.isspace() or character == "\0":
+            return False
+        self.open_find("" if character == "/" else character)
+        return True
+
+    def open_find(self, text):
+        self.finder.show()
+        self.find_entry.grab_focus_without_selecting()
+        if text or not self.find_entry.get_text():
+            self.find_entry.set_text(text)
+        else:
+            self.find_entry.select_region(0, -1)    # / again: what was looked for, ready to replace
+        self.find_entry.set_position(-1)
+        self.find()
+
+    def close_find(self):
+        if self.finder.get_visible():
+            self.finder.hide()
+            self.files.grab_focus()
+
+    def find_entry_key(self, _entry, event):
+        if event.keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down) or (
+                event.keyval == Gdk.KEY_F3 and not event.state & Gdk.ModifierType.SHIFT_MASK):
+            self.find_next(1)
+            return True
+        if event.keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_F3):
+            self.find_next(-1)
+            return True
         return False
+
+    def shown_names(self):
+        return [row[1] for row in self.files.get_model()]
+
+    def find(self):
+        text = self.find_entry.get_text()
+        found, row = find_rows(self.shown_names(), text)
+        if row is not None:
+            self.go_to_row(row)
+        self.show_found(text, found, row)
+
+    def find_next(self, step):
+        text = self.find_entry.get_text()
+        found, _ = find_rows(self.shown_names(), text)
+        cursor, _ = self.files.get_cursor()
+        row = next_found(found, cursor.get_indices()[0] if cursor else -1, step)
+        if row is not None:
+            self.go_to_row(row)
+        self.show_found(text, found, row)
+
+    def show_found(self, text, found, row):
+        self.find_label.set_text(find_status(found, row) if text else "")
+        style = self.find_entry.get_style_context()
+        (style.add_class if text and not found else style.remove_class)("error")
+
+    def go_to_row(self, row):
+        path = Gtk.TreePath.new_from_indices([row])
+        self.files.get_selection().unselect_all()
+        self.files.set_cursor(path, None, False)
+        self.files.scroll_to_cell(path, None, True, 0.5, 0)
 
     def deletable(self):
         entries = [entry for entry in self.selected() if entry.name != ".."]
@@ -1630,6 +1768,8 @@ class DesktopManager(DesktopFileManager):
         if event.keyval == Gdk.KEY_F5:
             self.refresh()
         elif event.keyval == Gdk.KEY_Escape:
+            if self.window.get_focus() in (self.local_view.find_entry, self.remote_view.find_entry):
+                return False        # closes the find bar
             self.cancel_operation()
         elif ctrl and event.keyval == Gdk.KEY_l:
             view = self.remote_view if self.remote_view.files.is_focus() else self.local_view
