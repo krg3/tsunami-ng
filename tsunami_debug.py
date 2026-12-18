@@ -19,6 +19,8 @@ import subprocess
 import sys
 import threading
 
+from tsunami_platform import private_folder
+
 ENV = "TSUNAMI_NG_DEBUG"
 LIMIT = 4000        # characters kept of a command line or of a command's output
 
@@ -49,7 +51,7 @@ def setup(role=None):
         return _path
     file = default_path() if value == "1" else Path(value).expanduser()
     try:
-        file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_folder(file.parent)
         handler = logging.FileHandler(file, mode="a", encoding="utf-8", errors="backslashreplace")
     except OSError as error:
         print(f"Cannot write the debug log {file}: {error}", file=sys.stderr or sys.__stderr__)

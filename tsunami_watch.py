@@ -24,7 +24,7 @@ from tsunami_folders import DEFAULT_IGNORE, Folder, signature
 from tsunami_manager import FileEntry, FileManager, Transfer, add_program_options, duration, find_programs, printable, start_debug
 from tsunami_notify import REPORTS, SECURITY_PORTS, Apprise, Event, Mail, MailSettings, Notifier, addresses, plural
 from tsunami_profiles import Connection, ServerProfiles, parse_port
-from tsunami_platform import lock as lock_file
+from tsunami_platform import lock as lock_file, private_folder
 from tsunami_ssh import SSH
 from tsunami_resume import ResumeStore
 
@@ -978,7 +978,7 @@ def status(state_dir):
 
 
 def write_example(path):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_folder(path.parent)
     try:
         handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -1020,7 +1020,7 @@ def main(argv=None):
         if args.command == "init":
             write_example(config)
             return 0
-        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_folder(state_dir)
         if args.command == "status":
             return status(state_dir)
         if args.command == "uninstall":

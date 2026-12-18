@@ -46,4 +46,4 @@ Name: "{autodesktop}\Tsunami NG"; Filename: "{app}\Tsunami NG.exe"; Tasks: deskt
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Run]
-Filename: "{app}\Tsunami NG.exe"; Description: "{cm:LaunchProgram,Tsunami NG}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Tsunami NG.exe"; Description: "{cm:LaunchProgram,Tsunami NG}"; Flags: nowait postinstall skipifsilent runasoriginaluser

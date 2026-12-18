@@ -12,7 +12,7 @@ from threading import Event
 import time
 
 import tsunami_debug
-from tsunami_platform import WINDOWS, TEMP_ROOT, capture, new_group, pread, stop_group, wait_readable
+from tsunami_platform import WINDOWS, TEMP_ROOT, capture, new_group, pread, private_folder, stop_group, wait_readable
 from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
 from tsunami_release import MANIFEST, PROGRAMS, SIGNATURE, ReleaseError, candidates, check_newer, load_release
 from tsunami_sftp import SftpSession, list_directory, walk_directory
@@ -820,7 +820,7 @@ class RemoteSession:
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tsunami-ng"
-        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_folder(cache)
         work = tempfile.mkdtemp(prefix="work.", dir=cache)
         command = [local_server, "--managed", "--punch-first", "--port=0", f"--upload-receiver={receiver}",
                    f"--managed-dir={work}", *([f"--max-rate={max_rate:g}"] if max_rate else []),

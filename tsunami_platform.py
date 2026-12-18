@@ -142,6 +142,16 @@ def stop_group(process):
         pass
 
 
+def private_folder(path):
+    """Make a folder (and any missing parents) only this user may use. On Windows, as any
+    folder: those in the user's own folder are private already, by the permissions they
+    inherit from it. Python 3.13 and later give a folder made with mode 0o700 permissions of
+    its own instead, for SYSTEM, Administrators and the folder's owner alone; and the owner of
+    a folder made by a program run as administrator (as the installer can start the app) is
+    the Administrators group, not the user, who then cannot use it."""
+    path.mkdir(parents=True, exist_ok=True, **({} if WINDOWS else {"mode": 0o700}))
+
+
 def lock(stream, wait=True):
     """Lock an open file for this process until it is closed. Without wait, raise OSError
     if another process holds the lock."""

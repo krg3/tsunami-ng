@@ -25,7 +25,7 @@ import tsunami_debug
 from tsunami_compress import (MIN_SIZE, TOOLS, Skipped, choose, compress_local, decompress_local, local_tools,
                               percent)
 from tsunami_profiles import Connection, ServerProfiles, parse_port
-from tsunami_platform import pread, wait_readable
+from tsunami_platform import pread, private_folder, wait_readable
 from tsunami_resume import (MIN_RESUME, SAMPLE, ResumeStore, local_samples, partial_name, remote_partial,
                             resume_key, sample_offsets)
 from tsunami_sftp import Tree
@@ -2118,7 +2118,7 @@ def launch_options(description, gui=False):
     client, local_server, server_binary, client_binary = find_programs(parser, args)
     config_dir = Path.home() / ".config" / "tsunami-ng"
     try:
-        config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_folder(config_dir)
     except OSError as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     return parser, (client, config_dir, local_server, server_binary, client_binary, args.direct)
