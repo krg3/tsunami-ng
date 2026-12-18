@@ -1,6 +1,6 @@
 ; Inno Setup script for the Tsunami NG installer. build.ps1 runs it after
 ; PyInstaller as
-;   iscc /DVersion=3.3 /DBuild=25 /DSource=<the PyInstaller folder> /DIcon=<.ico> /DOutput=<folder> tsunami-ng.iss
+;   iscc /DVersion=3.5 /DBuild=34 /DSource=<the PyInstaller folder> /DIcon=<.ico> /DOutput=<folder> tsunami-ng.iss
 ; Version is packaging/VERSION; Build counts the git commits, so a later build is always higher.
 
 #ifndef Version
