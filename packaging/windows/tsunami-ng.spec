@@ -1,5 +1,5 @@
 # PyInstaller spec for Tsunami NG on Windows (a folder, which the Inno Setup script installs).
-# .github/workflows/windows.yml runs it with TSUNAMI_NG_STAGE set to a folder holding:
+# build.ps1 runs it with TSUNAMI_NG_STAGE set to a folder holding:
 #   bin/tsunami.exe, bin/tsunamid.exe       the Windows transfer programs
 #   remote/tsunami, remote/tsunamid,        the signed Linux programs uploaded to servers
 #   remote/MANIFEST, remote/MANIFEST.sig

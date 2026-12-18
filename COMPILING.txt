@@ -335,8 +335,6 @@ PACKAGES
 
  It needs Docker (or Podman, with CONTAINER=podman); use sudo if your
  user is not in the docker group. The version is in packaging/VERSION.
- The Packages workflow in .github/workflows builds the same packages on
- GitHub when started from the Actions tab or when a v* tag is pushed.
 
  Packages install into /usr/lib/tsunami-ng with tsunami-ng and
  tsunami-ng-gui in /usr/bin, a desktop entry and an icon. They include
@@ -367,8 +365,7 @@ MACOS APP
  HELPERS, the script cross-compiles them with cargo-zigbuild and zig
  (brew install zig; cargo install cargo-zigbuild). Those are linked
  dynamically against glibc 2.17, so they run on nearly every Linux
- server but not on musl ones such as Alpine. The "macOS app" workflow
- in .github/workflows builds the helpers natively on Linux, then the app.
+ server but not on musl ones such as Alpine.
 
  On macOS the engine sends packets one call each and receives with
  recvmsg, as macOS lacks Linux's sendmmsg, recvmmsg and UDP GSO, so a Mac
@@ -389,3 +386,23 @@ MACOS APP
  Settings and history stay in ~/.config/tsunami-ng, as on Linux. The local
  pane opens in the home folder the first time, then in the folder last
  used. The app finds zstd and lz4 for compression in Homebrew's folders.
+
+
+WINDOWS INSTALLER
+-----------------
+
+ packaging/windows/build.ps1 builds the Windows installer, into
+ dist\windows\installer\. Run it on Windows (x64) with Rust, Visual
+ Studio's C++ build tools and Windows SDK, Python, GnuPG for Windows and
+ Inno Setup 6 or 7 installed:
+
+   powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1
+
+ The app is the Qt desktop file manager, frozen with PyInstaller, with
+ Windows builds of tsunami and tsunamid, gpgv.exe, and SSH through
+ Paramiko instead of OpenSSH. The Linux programs it uploads to servers
+ must be signed, as on Linux, so the release key stays off the Windows
+ machine: run make -f Makefile.tui sign on Linux and copy remote/ into
+ the source folder (or pass -Remote <folder>). The script checks their
+ signature before building. -Build sets the build number, by default the
+ count of git commits.

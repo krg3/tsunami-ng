@@ -6,7 +6,7 @@
 # Needs, on an Apple silicon Mac: rustup (cargo), uv, and for the Linux programs the app
 # uploads to servers either
 #   - HELPERS=<folder> holding x86_64/ and aarch64/, each with tsunami and tsunamid as
-#     make -f Makefile.tui remote builds them on Linux (the GitHub workflow does this), or
+#     make -f Makefile.tui remote builds them on Linux, or
 #   - zig and cargo-zigbuild, to cross-compile them here. Those link glibc dynamically,
 #     so they run on servers with glibc 2.17 or later (not Alpine).
 #
