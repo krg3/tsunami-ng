@@ -86,6 +86,14 @@ def parse(argv):
     return flags, values, options, argv[index:]
 
 
+def local_user():
+    """The user name to log in as when none is given: this computer's, in lower case on
+    Windows as OpenSSH's ssh there has it (Windows names are "Kyle" where the server's
+    account is kyle, and the server tells them apart)."""
+    name = getpass.getuser()
+    return name.lower() if WINDOWS else name
+
+
 def resolve(target, values, options):
     """(hostname, user, port, identity files) for a target, as ~/.ssh/config has them."""
     import paramiko
@@ -98,7 +106,7 @@ def resolve(target, values, options):
         except Exception:   # an unreadable or unusual config: as if there were none
             entry = {}
     hostname = entry.get("hostname", host)
-    user = user or values.get("l") or entry.get("user") or getpass.getuser()
+    user = user or values.get("l") or entry.get("user") or local_user()
     port = int(values.get("p") or options.get("port") or entry.get("port") or 22)
     identities = [os.path.expanduser(path) for path in entry.get("identityfile", [])]
     if "i" in values:
@@ -195,6 +203,7 @@ def load_key(path, batch):
 
 def authenticate(transport, hostname, user, identities, batch):
     import paramiko
+    log.info("Logging in to %s as %s", hostname, user)
     try:
         transport.auth_none(user)
         return
@@ -202,29 +211,31 @@ def authenticate(transport, hostname, user, identities, batch):
         allowed = list(error.allowed_types)
     except paramiko.AuthenticationException:
         allowed = ["publickey", "keyboard-interactive", "password"]
+    log.info("The server accepts %s", ", ".join(allowed))
 
-    def try_key(key):
+    def try_key(key, source):
         try:
             transport.auth_publickey(user, key)
-        except paramiko.AuthenticationException:
-            pass
-        except paramiko.SSHException:
-            pass
+        except (paramiko.AuthenticationException, paramiko.SSHException) as error:
+            log.info("%s key %s from %s refused: %s", key.get_name(), key.fingerprint, source,
+                     error or type(error).__name__)
         return transport.is_authenticated()
 
     if "publickey" in allowed:
         try:
             agent_keys = paramiko.Agent().get_keys()
+            log.info("The SSH agent has %d key(s)", len(agent_keys))
         except Exception:
+            log.info("No SSH agent to ask for keys", exc_info=True)
             agent_keys = ()
-        if any(try_key(key) for key in agent_keys):
+        if any(try_key(key, "the agent") for key in agent_keys):
             return
         ssh = Path.home() / ".ssh"
         files = [*identities, *(str(ssh / name) for name in ("id_ed25519", "id_ecdsa", "id_rsa"))]
         for path in dict.fromkeys(files):
             if Path(path).is_file():
                 key = load_key(path, batch)
-                if key is not None and try_key(key):
+                if key is not None and try_key(key, path):
                     return
     if not batch and "keyboard-interactive" in allowed:
         def answer(_title, _instructions, prompts):

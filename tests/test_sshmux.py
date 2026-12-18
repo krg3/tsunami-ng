@@ -308,3 +308,25 @@ class Multiplexer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(paramiko, "needs Paramiko")
+class Target(unittest.TestCase):
+    def resolve(self, target, windows, config=""):
+        from unittest import mock
+        import tsunami_sshmux
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "config"
+            path.write_text(config)
+            with mock.patch.object(tsunami_sshmux, "WINDOWS", windows), \
+                    mock.patch.object(tsunami_sshmux.getpass, "getuser", return_value="Kyle"):
+                return tsunami_sshmux.resolve(target, {"F": str(path)}, {})
+
+    def test_local_user_name_in_lower_case_on_windows_as_openssh_has_it(self):
+        self.assertEqual(self.resolve("example.com", True)[1], "kyle")
+        self.assertEqual(self.resolve("example.com", False)[1], "Kyle")
+
+    def test_given_or_configured_user_name_kept_as_it_is(self):
+        self.assertEqual(self.resolve("Admin@example.com", True)[1], "Admin")
+        config = "Host example.com\n    User Deploy\n    Port 2222\n"
+        self.assertEqual(self.resolve("example.com", True, config)[1:3], ("Deploy", 2222))
