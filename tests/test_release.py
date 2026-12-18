@@ -75,7 +75,7 @@ class Releases(unittest.TestCase):
         manifest = "".join([f"{tsunami_release.FORMAT}\n", "version 9.9\n", f"build {number}\n",
                             f"commit {'a' * 40}\n", f"machine {machine or platform.machine()}\n",
                             *(f"sha256 {hashes[p]} {p}\n" for p in tsunami_release.PROGRAMS)])
-        (folder / "MANIFEST").write_text(manifest)
+        (folder / "MANIFEST").write_bytes(manifest.encode())
         (folder / "MANIFEST.sig").write_bytes(
             gpg(self.keys[signer][0], "--armor", "--detach-sign", "-o", "-", data=manifest.encode()))
         return folder
@@ -99,7 +99,7 @@ class Releases(unittest.TestCase):
 
     def test_edited_manifest_is_refused(self):
         folder = self.build(7)
-        (folder / "MANIFEST").write_text((folder / "MANIFEST").read_text().replace("build 7", "build 70"))
+        (folder / "MANIFEST").write_bytes((folder / "MANIFEST").read_bytes().replace(b"build 7", b"build 70"))
         with self.assertRaisesRegex(ReleaseError, "signature"):
             self.load(folder)
 

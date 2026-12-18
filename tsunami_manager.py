@@ -2056,8 +2056,9 @@ class ShowVersion(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         from tsunami_release import local_version
         manifest = local_version()
-        parser.exit(message=f"tsunami-ng {manifest.version} build {manifest.build} ({manifest.commit})\n"
-                    if manifest else "tsunami-ng: unsigned build, no build number\n")
+        print(f"tsunami-ng {manifest.version} build {manifest.build} ({manifest.commit})"
+              if manifest else "tsunami-ng: unsigned build, no build number")
+        parser.exit()
 
 
 def add_program_options(parser):
