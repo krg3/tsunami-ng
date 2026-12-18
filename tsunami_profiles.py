@@ -1,12 +1,13 @@
 """Connection settings, saved sites, folders and bookmarks shared by both file managers."""
 from dataclasses import asdict, dataclass, field, replace
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 from typing import Optional
+
+from tsunami_platform import lock as lock_file
 
 
 def parse_port(value, label, optional=False):
@@ -268,7 +269,7 @@ class ServerProfiles:
     def _locked(self):
         lock = os.open(self.lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
         stream = os.fdopen(lock, "w")
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        lock_file(stream)
         return stream   # closing the file releases the lock
 
     def _write(self, tree):

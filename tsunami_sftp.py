@@ -1,12 +1,12 @@
 """Read directories and make simple changes over the SFTP v3 subsystem."""
 from dataclasses import dataclass, field
 import os
-import selectors
 import stat
 import struct
 import subprocess
-import tempfile
 import time
+
+from tsunami_platform import capture, pread, wait_readable
 
 
 def uint(value):
@@ -66,18 +66,16 @@ class DirectoryReader:
     def read(self, length):
         result = bytearray()
         deadline = time.monotonic() + 15
-        with selectors.DefaultSelector() as selector:
-            selector.register(self.process.stdout, selectors.EVENT_READ)
-            while len(result) < length:
-                if self.cancel.is_set():
-                    raise RuntimeError("Cancelled")
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("SFTP did not respond")
-                if selector.select(0.2):
-                    chunk = os.read(self.process.stdout.fileno(), length - len(result))
-                    if not chunk:
-                        raise RuntimeError("SFTP connection closed")
-                    result.extend(chunk)
+        while len(result) < length:
+            if self.cancel.is_set():
+                raise RuntimeError("Cancelled")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("SFTP did not respond")
+            if wait_readable([self.process.stdout], 0.2):
+                chunk = os.read(self.process.stdout.fileno(), length - len(result))
+                if not chunk:
+                    raise RuntimeError("SFTP connection closed")
+                result.extend(chunk)
         return result
 
     def exchange(self, kind, payload):
@@ -207,7 +205,7 @@ def walk_directory(command, path, cancel):
 
 def run_sftp(command, cancel, action):
     """Start an SFTP session, run action(reader) and return its result."""
-    with tempfile.TemporaryFile() as errors:
+    with capture() as errors:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors)
         try:
@@ -215,7 +213,7 @@ def run_sftp(command, cancel, action):
             reader.start()
             return action(reader)
         except (OSError, RuntimeError, ValueError) as error:
-            diagnostics = os.fsdecode(os.pread(errors.fileno(), 4096, 0)).strip()
+            diagnostics = os.fsdecode(pread(errors, 4096, 0)).strip()
             if diagnostics:
                 raise RuntimeError(f"{error}: {diagnostics}") from error
             raise

@@ -3,7 +3,6 @@ import argparse
 import hashlib
 from collections import deque
 import queue as queues
-import selectors
 from concurrent.futures import ThreadPoolExecutor
 from configparser import ConfigParser
 from contextlib import nullcontext
@@ -24,6 +23,7 @@ from dataclasses import replace
 from tsunami_compress import (MIN_SIZE, TOOLS, Skipped, choose, compress_local, decompress_local, local_tools,
                               percent)
 from tsunami_profiles import Connection, ServerProfiles, parse_port
+from tsunami_platform import pread, wait_readable
 from tsunami_resume import (MIN_RESUME, SAMPLE, ResumeStore, local_samples, partial_name, remote_partial,
                             resume_key, sample_offsets)
 from tsunami_sftp import Tree
@@ -395,14 +395,12 @@ class LineReader:
 
     def __init__(self, stream):
         self.stream, self.buffer = stream, b""
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(stream, selectors.EVENT_READ)
 
     def readline(self, cancel):
         while b"\n" not in self.buffer:
             if cancel.is_set():
                 raise RuntimeError("Cancelled")
-            if self.selector.select(0.2):
+            if wait_readable([self.stream], 0.2):
                 chunk = os.read(self.stream.fileno(), 65536)
                 if not chunk:
                     line, self.buffer = self.buffer, b""
@@ -416,7 +414,7 @@ class OutputReader:
     """Lines a running process appends to a file, waiting a moment at a time so Cancel is noticed."""
 
     def __init__(self, stream, process):
-        self.fd, self.process = stream.fileno(), process
+        self.stream, self.process = stream, process
         self.offset, self.buffer = 0, b""
 
     def readline(self, cancel):
@@ -424,7 +422,7 @@ class OutputReader:
             if cancel.is_set():
                 raise RuntimeError("Cancelled")
             finished = self.process.poll() is not None
-            data = os.pread(self.fd, 65536, self.offset)
+            data = pread(self.stream, 65536, self.offset)
             if data:
                 self.offset += len(data)
                 self.buffer += data
@@ -2074,8 +2072,9 @@ def find_programs(parser, args):
     root = Path(__file__).resolve().parent
     # Built by make -f Makefile.tui. Programs of the same name elsewhere on the PATH may
     # be the original Tsunami, whose protocol these do not speak, so they are not used.
-    adjacent = root / "bin" / "tsunami"
-    local_server = root / "bin" / "tsunamid"
+    exe = ".exe" if os.name == "nt" else ""
+    adjacent = root / "bin" / f"tsunami{exe}"
+    local_server = root / "bin" / f"tsunamid{exe}"
     # Statically linked copies, when built (make -f Makefile.tui remote), run on servers with
     # an older Linux than this one, so they are the ones uploaded.
     static = root / "remote"

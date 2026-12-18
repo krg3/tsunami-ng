@@ -11,6 +11,7 @@ pub mod frame;
 pub mod msg;
 pub mod net;
 pub mod ranges;
+pub mod sys;
 
 /// The TCP port a server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 46224;

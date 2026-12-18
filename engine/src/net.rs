@@ -2,10 +2,12 @@
 //! sends up to 44 packets), sendmmsg otherwise, and recvmmsg to receive.
 //!
 //! Those calls are Linux's own. On macOS, which has none of them, packets go out one call
-//! each and come in through recvmsg, as many as are waiting per call.
+//! each and come in through recvmsg, as many as are waiting per call. Windows does the same
+//! with the standard library's calls.
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -347,6 +349,120 @@ impl RecvBatch {
             let truncated = header.msg_flags & libc::MSG_TRUNC != 0;
             self.lengths[count] = if truncated { 0 } else { received as usize };
             count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn packet(&mut self, index: usize) -> &mut [u8] {
+        let start = index * self.slot;
+        &mut self.data[start..start + self.lengths[index]]
+    }
+}
+
+// Windows: one call per packet, as on macOS.
+
+/// Set the don't-fragment bit on every packet, as on Linux and macOS. Windows has no option
+/// for IPv6 (which never fragments in transit) and sets it for IPv4, mapped addresses too.
+#[cfg(windows)]
+pub fn set_no_fragment(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_DONTFRAGMENT, SOCKET};
+    let on: i32 = 1;
+    // SAFETY: setsockopt with a pointer to an i32 and its size; failure is harmless.
+    unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            IPPROTO_IP,
+            IP_DONTFRAGMENT,
+            &on as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+    }
+}
+
+/// Windows cannot segment sends this way.
+#[cfg(windows)]
+pub fn enable_gso(_socket: &UdpSocket, _size: usize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn disable_gso(_socket: &UdpSocket) {}
+
+/// Send packets of equal length (the last may be shorter), laid out back to back in data,
+/// one call each; a full send buffer is waited out once some are out, as on macOS.
+#[cfg(windows)]
+pub fn send_packets(socket: &UdpSocket, data: &[u8], packet: usize, _gso: bool, to: SocketAddr) -> io::Result<()> {
+    for (index, chunk) in data.chunks(packet).enumerate() {
+        let mut waits = 0;
+        loop {
+            match socket.send_to(chunk, to) {
+                Ok(sent) if sent == chunk.len() => break,
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short UDP send")),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                // WSAENOBUFS and WSAEWOULDBLOCK
+                Err(error) if index > 0 && waits < 1000 && matches!(error.raw_os_error(), Some(10055) | Some(10035)) => {
+                    waits += 1;
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Buffers for receiving many packets: the first waited for, then those already waiting.
+#[cfg(windows)]
+pub struct RecvBatch {
+    data: Vec<u8>,
+    slot: usize,
+    lengths: Vec<usize>,
+}
+
+#[cfg(windows)]
+impl RecvBatch {
+    pub fn new(count: usize, slot: usize) -> RecvBatch {
+        RecvBatch { data: vec![0u8; count * slot], slot, lengths: vec![0; count] }
+    }
+
+    /// Wait for packets, up to the socket's read timeout, then take any others already
+    /// waiting; how many arrived (0 on timeout).
+    pub fn recv(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        let mut count = 0;
+        while count < self.lengths.len() {
+            if count == 1 {
+                socket.set_nonblocking(true)?;
+            }
+            let slot = &mut self.data[count * self.slot..(count + 1) * self.slot];
+            match socket.recv_from(slot) {
+                Ok((received, _)) => {
+                    self.lengths[count] = received;
+                    count += 1;
+                }
+                // WSAEMSGSIZE: a packet larger than a slot, dropped like a truncated one.
+                Err(error) if error.raw_os_error() == Some(10040) => {
+                    self.lengths[count] = 0;
+                    count += 1;
+                }
+                Err(error) => {
+                    let result = match error.kind() {
+                        io::ErrorKind::Interrupted if count == 0 => continue,
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted => Ok(count),
+                        // An ICMP error from an earlier send; nothing to do with receiving.
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused if count == 0 => continue,
+                        _ if count > 0 => Ok(count),
+                        _ => Err(error),
+                    };
+                    if count > 0 {
+                        socket.set_nonblocking(false)?;
+                    }
+                    return result;
+                }
+            }
+        }
+        if count > 1 {
+            socket.set_nonblocking(false)?;
         }
         Ok(count)
     }

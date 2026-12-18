@@ -11,11 +11,9 @@
 //! lines on stderr, and TSUNAMI_NG_PUNCH_HOST for a UDP hole punch to that host.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -29,6 +27,7 @@ use tsunami_ng_engine::frame::{closed, read_frame, write_frame, FrameReceiver, F
 use tsunami_ng_engine::msg::Msg;
 use tsunami_ng_engine::net::{self, RecvBatch};
 use tsunami_ng_engine::ranges::{Bitmap, Written};
+use tsunami_ng_engine::sys;
 use tsunami_ng_engine::{
     block_count, block_len, human_rate, human_size, Header, BATCH_MARKER, DEFAULT_PORT, HEADER_LEN, KIND_DATA, KIND_PROBE,
     KEEP_OPEN, KIND_PUNCH, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, PROGRESS_MARKER, RESUMED_MARKER, SAVED_MARKER, TAG_LEN, VERSION,
@@ -84,7 +83,7 @@ fn main() {
 }
 
 fn run(mode: &str, host: &str, port: u16, rest: &[OsString]) -> Result<i32, String> {
-    let secret = std::env::var_os("TSUNAMI_NG_PASSPHRASE").map(|s| s.into_vec()).unwrap_or_default();
+    let secret = std::env::var_os("TSUNAMI_NG_PASSPHRASE").map(sys::os_bytes).unwrap_or_default();
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let mut client = Client::connect(host, port, &secret)?;
     client.progress = set("TSUNAMI_NG_PROGRESS").is_some() && !matches!(mode, "--list-files" | "--probe");
@@ -117,7 +116,7 @@ fn run(mode: &str, host: &str, port: u16, rest: &[OsString]) -> Result<i32, Stri
         "--probe" => 0,
         "--download-file" => {
             client.open_udp(set("TSUNAMI_NG_PUNCH_HOST").map(|h| h.to_string_lossy().into_owned()))?;
-            let remote = rest[0].clone().into_vec();
+            let remote = sys::os_bytes(rest[0].clone());
             match client.receive(&remote, Path::new(&rest[1]), None, false) {
                 Outcome::Done { details, .. } => {
                     println!("{details}");
@@ -376,13 +375,7 @@ impl Client {
         };
         // Opened only now, so a refused file leaves nothing behind; packets wait meanwhile
         // in the socket's buffer.
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(local)
-        {
+        let file = match sys::open_write(&local.to_path_buf()) {
             Ok(file) => file,
             Err(e) => {
                 self.abort(file_id);
@@ -813,7 +806,7 @@ impl DiskWriter {
                 match jobs.recv_timeout(Duration::from_millis(500)) {
                     Ok(DiskJob::Data(offset, mut data)) => {
                         if broken.is_none() {
-                            match file.write_all_at(&data, offset) {
+                            match sys::write_all_at(&file, &data, offset) {
                                 Ok(()) => written.insert(offset, offset + data.len() as u64),
                                 Err(e) => {
                                     *failed.lock().unwrap() = Some(e.to_string());
@@ -953,7 +946,7 @@ fn run_batch(client: &mut Client, install: bool) -> i32 {
         }
         let resume = parse_resume(&resume);
         eprintln!("{BATCH_MARKER} START {index}");
-        let destination = PathBuf::from(OsString::from_vec(local));
+        let destination = sys::bytes_path(&local);
         let target = if install {
             match prepare_stage(&destination) {
                 Ok(partial) => partial,

@@ -19,6 +19,8 @@ import tempfile
 import threading
 import time
 
+from tsunami_platform import capture
+
 STREAM_MAX_SIZE = 8 << 20       # files smaller than this go by tar stream instead of Tsunami
 STREAM_FILES = 128              # most files in one stream
 STREAM_BYTES = 32 << 20         # and the most bytes of their data
@@ -124,7 +126,7 @@ def download_stream(session, jobs, batch, cancel):
     script = "cd / && exec tar -chf - -- " + " ".join(shlex.quote(name) for name in wanted)
     received = {}   # member name -> local file, for hard links tar sends as references
     broken = None
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+    with capture() as errors, subprocess.Popen(
             session.ssh(script), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors) as process, \
             killed_on_cancel(process, cancel):
         try:
@@ -207,7 +209,7 @@ def upload_stream(session, jobs, batch, cancel):
         entries.append((str(stage), str(destination), job.entry.size))
     outcome = {}
     sent = set()
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+    with capture() as errors, subprocess.Popen(
             session.ssh(upload_script(entries)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=errors) as process, killed_on_cancel(process, cancel):
         try:

@@ -89,7 +89,7 @@ def verify_signature(data, signature, keyring=None):
         # elsewhere can stand in for the release key.
         try:
             result = subprocess.run(
-                ["gpgv", "--homedir", home, "--keyring", str(Path(keyring).resolve()), "--status-fd", "1",
+                ["gpgv", "--homedir", home, "--keyring", Path(keyring).resolve().as_posix(), "--status-fd", "1",
                  str(detached), str(signed)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30)
         except FileNotFoundError:

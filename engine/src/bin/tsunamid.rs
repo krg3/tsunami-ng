@@ -7,9 +7,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
@@ -22,6 +21,7 @@ use tsunami_ng_engine::frame::{closed, read_frame, write_frame, FrameReceiver, F
 use tsunami_ng_engine::msg::Msg;
 use tsunami_ng_engine::net::{self, MAX_BURST};
 use tsunami_ng_engine::ranges::Pending;
+use tsunami_ng_engine::sys;
 use tsunami_ng_engine::{
     block_count, block_len, human_rate, human_size, show, Header, BLOCK_SIZE, DEFAULT_PORT, HEADER_LEN, KIND_DATA,
     KIND_PROBE, KIND_PUNCH, KEEP_OPEN, MIN_BLOCK_SIZE, TAG_LEN, VERSION, opener, probe_sizes,
@@ -109,14 +109,15 @@ fn parse_args() -> Config {
         receiver: None,
         managed_dir: None,
         files: Vec::new(),
-        secret: std::env::var_os("TSUNAMI_NG_PASSPHRASE").map(|s| s.into_vec()).unwrap_or_default(),
+        secret: std::env::var_os("TSUNAMI_NG_PASSPHRASE").map(sys::os_bytes).unwrap_or_default(),
         max_rate: DEFAULT_MAX_RATE,
         verbose: false,
     };
     let mut args = std::env::args_os().skip(1);
     let mut options = true;
     while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
+        let bytes = sys::os_bytes(arg.clone());
+        let bytes = bytes.as_slice();
         if !options || !bytes.starts_with(b"--") {
             config.files.push(bytes.to_vec());
             continue;
@@ -146,10 +147,14 @@ fn parse_args() -> Config {
             }
             "--managed-dir" => {
                 let dir = value(&mut args).into_bytes();
-                if !dir.starts_with(b"/") {
+                if !sys::bytes_path(&dir).is_absolute() {
                     fail("--managed-dir needs an absolute path");
                 }
-                config.managed_dir = Some(dir.strip_suffix(b"/").map(|d| d.to_vec()).unwrap_or(dir));
+                let dir = match dir.split_last() {
+                    Some((last, rest)) if sys::is_separator(*last) => rest.to_vec(),
+                    _ => dir,
+                };
+                config.managed_dir = Some(dir);
             }
             "--max-rate" => {
                 let mbits: f64 = value(&mut args).parse().unwrap_or_else(|_| fail("--max-rate needs megabits per second"));
@@ -185,14 +190,19 @@ impl Config {
     /// the files named on the command line, and plain names inside the managed folder.
     fn allowed(&self, name: &[u8]) -> Option<(PathBuf, bool)> {
         if self.files.iter().any(|file| file == name) {
-            return Some((PathBuf::from(OsString::from_vec(name.to_vec())), false));
+            return Some((sys::bytes_path(name), false));
         }
         let dir = self.managed_dir.as_ref()?;
-        let rest = name.strip_prefix(dir.as_slice())?.strip_prefix(b"/")?;
-        if rest.is_empty() || rest.contains(&b'/') || rest == b"." || rest == b".." {
+        let (separator, rest) = name.strip_prefix(dir.as_slice())?.split_first()?;
+        if !sys::is_separator(*separator)
+            || rest.is_empty()
+            || rest.iter().any(|b| sys::is_separator(*b) || (cfg!(windows) && *b == b':'))
+            || rest == b"."
+            || rest == b".."
+        {
             return None;
         }
-        Some((PathBuf::from(OsString::from_vec(name.to_vec())), true))
+        Some((sys::bytes_path(name), true))
     }
 }
 
@@ -381,7 +391,7 @@ impl<'a> Session<'a> {
             .files
             .iter()
             .filter_map(|name| {
-                let metadata = std::fs::metadata(OsString::from_vec(name.clone())).ok()?;
+                let metadata = std::fs::metadata(sys::bytes_path(name)).ok()?;
                 metadata.is_file().then(|| (name.clone(), metadata.len()))
             })
             .collect();
@@ -536,11 +546,7 @@ impl<'a> Session<'a> {
         let Some((path, no_links)) = self.config.allowed(name) else {
             return Err(Stop::Refuse(format!("{} is not shared by this server", show(name))));
         };
-        let flags = libc::O_CLOEXEC | if no_links { libc::O_NOFOLLOW } else { 0 };
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(&path)
+        let file = sys::open_read(&path, no_links)
             .map_err(|e| Stop::Refuse(format!("Could not open {}: {e}", path.display())))?;
         let metadata = file.metadata().map_err(|e| Stop::Refuse(e.to_string()))?;
         if !metadata.is_file() {
@@ -965,51 +971,70 @@ impl Blaster {
             while end < self.chosen.len() && self.chosen[end] == self.chosen[end - 1] + 1 {
                 end += 1;
             }
-            let mut iovecs: Vec<libc::iovec> = (index..end)
-                .map(|i| {
-                    let length = block_len(self.chosen[i], self.size, self.block_size);
-                    libc::iovec {
-                        iov_base: self.buffer[i * slot + HEADER_LEN..].as_mut_ptr() as *mut libc::c_void,
-                        iov_len: length,
+            #[cfg(unix)]
+            {
+                let mut iovecs: Vec<libc::iovec> = (index..end)
+                    .map(|i| {
+                        let length = block_len(self.chosen[i], self.size, self.block_size);
+                        libc::iovec {
+                            iov_base: self.buffer[i * slot + HEADER_LEN..].as_mut_ptr() as *mut libc::c_void,
+                            iov_len: length,
+                        }
+                    })
+                    .collect();
+                let wanted: usize = iovecs.iter().map(|v| v.iov_len).sum();
+                let offset = self.chosen[index] * self.block_size as u64;
+                let mut got = 0usize;
+                while got < wanted {
+                    // Skip what earlier reads filled.
+                    let mut skip = got;
+                    let mut first = 0;
+                    while skip >= iovecs[first].iov_len {
+                        skip -= iovecs[first].iov_len;
+                        first += 1;
                     }
-                })
-                .collect();
-            let wanted: usize = iovecs.iter().map(|v| v.iov_len).sum();
-            let offset = self.chosen[index] * self.block_size as u64;
-            let mut got = 0usize;
-            while got < wanted {
-                // Skip what earlier reads filled.
-                let mut skip = got;
-                let mut first = 0;
-                while skip >= iovecs[first].iov_len {
-                    skip -= iovecs[first].iov_len;
-                    first += 1;
-                }
-                iovecs[first].iov_base = unsafe { (iovecs[first].iov_base as *mut u8).add(skip) } as *mut libc::c_void;
-                iovecs[first].iov_len -= skip;
-                // SAFETY: the iovecs point into self.buffer, within each packet's slot.
-                let read = unsafe {
-                    libc::preadv(
-                        file.as_raw_fd(),
-                        iovecs[first..].as_ptr(),
-                        (iovecs.len() - first) as libc::c_int,
-                        (offset + got as u64) as libc::off_t,
-                    )
-                };
-                if read < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        continue;
+                    iovecs[first].iov_base = unsafe { (iovecs[first].iov_base as *mut u8).add(skip) } as *mut libc::c_void;
+                    iovecs[first].iov_len -= skip;
+                    // SAFETY: the iovecs point into self.buffer, within each packet's slot.
+                    let read = unsafe {
+                        libc::preadv(
+                            file.as_raw_fd(),
+                            iovecs[first..].as_ptr(),
+                            (iovecs.len() - first) as libc::c_int,
+                            (offset + got as u64) as libc::off_t,
+                        )
+                    };
+                    if read < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(Stop::Refuse(format!("Could not read the file: {error}")));
                     }
-                    return Err(Stop::Refuse(format!("Could not read the file: {error}")));
+                    if read == 0 {
+                        return Err(Stop::Refuse("The file shrank while it was being sent".into()));
+                    }
+                    got += read as usize;
+                    // Put the adjusted iovec back to its packet's start for the next round.
+                    iovecs[first].iov_len += skip;
+                    iovecs[first].iov_base = unsafe { (iovecs[first].iov_base as *mut u8).sub(skip) } as *mut libc::c_void;
                 }
-                if read == 0 {
-                    return Err(Stop::Refuse("The file shrank while it was being sent".into()));
+            }
+            // Windows has no preadv: read each block of the run into its packet.
+            #[cfg(windows)]
+            for i in index..end {
+                let length = block_len(self.chosen[i], self.size, self.block_size);
+                let target = &mut self.buffer[i * slot + HEADER_LEN..i * slot + HEADER_LEN + length];
+                let offset = self.chosen[i] * self.block_size as u64;
+                let mut got = 0;
+                while got < length {
+                    match sys::read_at(file, &mut target[got..], offset + got as u64) {
+                        Ok(0) => return Err(Stop::Refuse("The file shrank while it was being sent".into())),
+                        Ok(read) => got += read,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(Stop::Refuse(format!("Could not read the file: {error}"))),
+                    }
                 }
-                got += read as usize;
-                // Put the adjusted iovec back to its packet's start for the next round.
-                iovecs[first].iov_len += skip;
-                iovecs[first].iov_base = unsafe { (iovecs[first].iov_base as *mut u8).sub(skip) } as *mut libc::c_void;
             }
             index = end;
         }
@@ -1035,14 +1060,13 @@ impl Blaster {
         loop {
             match net::send_packets(socket, data, slot, session.gso, destination) {
                 Ok(()) => break,
-                Err(error) if session.gso && matches!(error.raw_os_error(), Some(libc::EIO) | Some(libc::EINVAL)) => {
+                Err(error) if session.gso && sys::gso_unsupported(&error) => {
                     // The path cannot segment for us after all; send packet by packet.
                     net::disable_gso(socket);
                     session.gso = false;
                 }
                 Err(error)
-                    if attempts < 1000
-                        && matches!(error.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::EAGAIN) | Some(libc::ECONNREFUSED)) =>
+                    if attempts < 1000 && sys::send_should_retry(&error) =>
                 {
                     attempts += 1;
                     thread::sleep(Duration::from_micros(500));

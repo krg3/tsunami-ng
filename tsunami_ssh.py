@@ -3,9 +3,6 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import secrets
-import select
-import selectors
-import signal
 import socket
 import shlex
 import shutil
@@ -14,10 +11,20 @@ import tempfile
 from threading import Event
 import time
 
+from tsunami_platform import WINDOWS, TEMP_ROOT, capture, new_group, pread, stop_group, wait_readable
 from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
 from tsunami_release import MANIFEST, PROGRAMS, SIGNATURE, ReleaseError, candidates, check_newer, load_release
 from tsunami_sftp import list_directory, walk_directory
 from tsunami_stream import CHECK_TAR
+
+# The ssh and sftp commands: OpenSSH's own, except on Windows, whose OpenSSH cannot share a
+# login between commands, where tsunami_sshmux stands in for them (also wherever
+# TSUNAMI_NG_SSHMUX=1, which the tests use).
+if WINDOWS or os.environ.get("TSUNAMI_NG_SSHMUX") == "1":
+    from tsunami_sshmux import command as _mux_command
+    SSH, SFTP = _mux_command("ssh"), _mux_command("sftp")
+else:
+    SSH, SFTP = ["ssh"], ["sftp"]
 
 WORK_MARKER = b"TSUNAMI-NG-WORK "
 
@@ -92,20 +99,18 @@ def stream_client(args, cancel, progress, *, cwd=None, timeout=None, env=None):
     deadline = None if timeout is None else time.monotonic() + timeout
     output, errors, partial = bytearray(), bytearray(), b""
     with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          stdin=subprocess.DEVNULL, env=env) as process, \
-            selectors.DefaultSelector() as selector:
-        selector.register(process.stdout, selectors.EVENT_READ)
-        selector.register(process.stderr, selectors.EVENT_READ)
-        while selector.get_map():
+                          stdin=subprocess.DEVNULL, env=env) as process:
+        streams = [process.stdout, process.stderr]
+        while streams:
             if cancel.is_set() or (deadline is not None and time.monotonic() >= deadline):
                 process.kill()
                 process.wait()
                 raise RuntimeError("Cancelled" if cancel.is_set() else "Operation timed out")
-            for key, _ in selector.select(0.2):
-                chunk = os.read(key.fileobj.fileno(), 65536)
+            for stream in wait_readable(streams, 0.2):
+                chunk = os.read(stream.fileno(), 65536)
                 if not chunk:
-                    selector.unregister(key.fileobj)
-                elif key.fileobj is process.stdout:
+                    streams.remove(stream)
+                elif stream is process.stdout:
                     output.extend(chunk)
                 else:
                     *lines, partial = (partial + chunk).split(b"\n")
@@ -255,7 +260,7 @@ class RemoteSession:
         self.ssh_options = ["-o", f"Port={ssh_port}"] if ssh_port is not None else []
         self.server_binary = server_binary
         self.client_binary = client_binary
-        self.temp = tempfile.TemporaryDirectory(prefix="tsunami-ssh-", dir="/tmp")
+        self.temp = tempfile.TemporaryDirectory(prefix="tsunami-ssh-", dir=TEMP_ROOT)
         self.control = str(Path(self.temp.name) / "control")
         self.build = None       # the folder in ~/.tsunami-ng of the programs to run, once known
         self.tools = None       # compression tools the server has, once asked
@@ -263,7 +268,7 @@ class RemoteSession:
         self.machine = None     # the server's machine type, once asked (see helper)
 
     def authenticate(self, cancel=None, askpass=None):
-        command = ["ssh", *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
+        command = [*SSH, *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
                    "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
                    "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10", "--", self.target]
         if not askpass:
@@ -272,27 +277,24 @@ class RemoteSession:
 
         env = {**os.environ, "SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force",
                "TSUNAMI_NG_ASKPASS": "1"}
-        with tempfile.TemporaryFile() as errors, subprocess.Popen(
-            command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+        with capture() as errors, subprocess.Popen(
+            command, env=env, **new_group(), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=errors,
         ) as process:
             while process.poll() is None:
                 if cancel.wait(0.1):
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    stop_group(process)
                     raise RuntimeError("SSH login cancelled")
             if process.returncode:
                 raise RuntimeError(read_output(errors) or f"SSH exited with status {process.returncode}")
 
     def ssh(self, *arguments, subsystem=False):
         options = ["-s"] if subsystem else []
-        return ["ssh", *self.ssh_options, "-T", "-S", self.control, "-o", "BatchMode=yes",
+        return [*SSH, *self.ssh_options, "-T", "-S", self.control, "-o", "BatchMode=yes",
                 "-o", "ProxyCommand=false", *options, "--", self.target, *arguments]
 
     def connect(self, directory, cancel):
-        resolved, _ = run_client(["ssh", *self.ssh_options, "-G", "--", self.target], cancel, timeout=10)
+        resolved, _ = run_client([*SSH, *self.ssh_options, "-G", "--", self.target], cancel, timeout=10)
         self.host = next((line.split(" ", 1)[1] for line in os.fsdecode(resolved).splitlines()
                           if line.startswith("hostname ")), self.target.rsplit("@", 1)[-1])
         return self.list(directory, cancel)
@@ -477,7 +479,7 @@ class RemoteSession:
                                               for local, name in release.files())
         try:
             run_client(
-                ["sftp", *self.ssh_options, "-b", "-", "-o", f"ControlPath={self.control}", "-o", "BatchMode=yes",
+                [*SFTP, *self.ssh_options, "-b", "-", "-o", f"ControlPath={self.control}", "-o", "BatchMode=yes",
                  "-o", "ProxyCommand=false", "--", self.target],
                 cancel, input_data=batch.encode(), cwd=release.folder, timeout=120,
             )
@@ -534,7 +536,7 @@ class RemoteSession:
 
     @contextmanager
     def forward_download(self, cancel, remote_port):
-        args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
+        args = [*SSH, *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         if cancel.is_set():
             raise RuntimeError("Cancelled")
@@ -601,14 +603,14 @@ class RemoteSession:
             trap 'exit 1' HUP INT TERM
             cat <&3 >/dev/null
         """
-        with tempfile.TemporaryFile() as output:
+        with capture() as output:
             try:
                 with self.remote_process(script, secret, output, "download") as process:
                     deadline = time.monotonic() + 8
                     remote_port = None
                     while process.poll() is None and not cancel.is_set():
                         # The server prints the port it listens on as a line of its own.
-                        remote_port = next((int(line) for line in os.pread(output.fileno(), 16384, 0).splitlines()
+                        remote_port = next((int(line) for line in pread(output, 16384, 0).splitlines()
                                             if line.strip().isdigit()), None)
                         if remote_port is not None:
                             break
@@ -625,7 +627,7 @@ class RemoteSession:
                                 f"Could not reach remote Tsunami through SSH forwarding: {error}"
                             ) from error
                         found = [line[len(WORK_MARKER):] for line in
-                                 os.pread(output.fileno(), 16384, 0).splitlines() if line.startswith(WORK_MARKER)]
+                                 pread(output, 16384, 0).splitlines() if line.startswith(WORK_MARKER)]
                         work = os.fsdecode(found[0]) if found and found[0].startswith(b"/") else None
                         yield "127.0.0.1", forwarded_port, secret, work
             except (OSError, RuntimeError) as error:
@@ -645,12 +647,12 @@ class RemoteSession:
         command = [local_server, "--managed", "--punch-first", "--port=0", f"--upload-receiver={receiver}", request]
         env = {**os.environ, "TSUNAMI_NG_PASSPHRASE": secret}
         udp_target = f"Sending UDP to {receiver}"
-        with tempfile.TemporaryFile() as errors:
-            sender = subprocess.Popen(command, cwd=source.parent, env=env, start_new_session=True,
+        with capture() as errors:
+            sender = subprocess.Popen(command, cwd=source.parent, env=env, **new_group(),
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
             try:
                 try:
-                    if not select.select([sender.stdout], [], [], 5)[0]:
+                    if not wait_readable([sender.stdout], 5):
                         raise RuntimeError("Local Tsunami sender did not report its port")
                     port = sender.stdout.readline().strip()
                     if not port.isdigit():
@@ -658,10 +660,7 @@ class RemoteSession:
                     details = self.forward_upload(int(port), request, destination, size, secret, cancel,
                                                   progress)
                 finally:
-                    try:
-                        os.killpg(sender.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    stop_group(sender)
                     sender.wait()
                     sender.stdout.close()
             except (OSError, RuntimeError) as error:
@@ -679,7 +678,7 @@ class RemoteSession:
     @contextmanager
     def forward_remote(self, local_port, cancel):
         """Forward a server loopback port to local_port; yields the server's port."""
-        args = ["ssh", *self.ssh_options, "-S", self.control, "-O"]
+        args = [*SSH, *self.ssh_options, "-S", self.control, "-O"]
         target = ["--", self.target]
         route = f"127.0.0.1:{{}}:127.0.0.1:{local_port}"
         # Finish the forwarding request even if cancelled, so its port is known
@@ -721,7 +720,7 @@ class RemoteSession:
                 while True:
                     if cancel.is_set():
                         raise RuntimeError("Cancelled")
-                    if not select.select([process.stdout], [], [], 0.2)[0]:
+                    if not wait_readable([process.stdout], 0.2):
                         continue
                     chunk = os.read(process.stdout.fileno(), 65536)
                     if not chunk:
@@ -782,7 +781,7 @@ class RemoteSession:
 
     def stop_receiver(self, output):
         """Stop a batch receiver mid-file; it removes its partial file as it exits."""
-        found = [line[len(RECEIVER_MARKER):] for line in os.pread(output.fileno(), 65536, 0).splitlines()
+        found = [line[len(RECEIVER_MARKER):] for line in pread(output, 65536, 0).splitlines()
                  if line.startswith(RECEIVER_MARKER)]
         if found and found[0].isdigit():
             try:
@@ -816,27 +815,24 @@ class RemoteSession:
         script = (f'echo "{RECEIVER_MARKER.decode()}$$"\n' + PUNCH_BACK +
                   f'TSUNAMI_NG_PUNCH_HOST="$punch" TSUNAMI_NG_PROGRESS=1 exec "$HOME/.tsunami-ng/{self.receiver}" '
                   f'--receive-batch 127.0.0.1 "$forwarded_port"')
-        with tempfile.TemporaryFile() as errors, cleaned(work):
-            sender = subprocess.Popen(command, cwd="/", env=env, start_new_session=True,
+        with capture() as errors, cleaned(work):
+            sender = subprocess.Popen(command, cwd="/", env=env, **new_group(),
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
 
             def stop_sender():
                 # Without its sender the receiver's connection fails, so it gives up promptly.
-                try:
-                    os.killpg(sender.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                stop_group(sender)
                 sender.wait()
 
             try:
                 try:
-                    if not select.select([sender.stdout], [], [], 5)[0]:
+                    if not wait_readable([sender.stdout], 5):
                         raise RuntimeError("Local Tsunami sender did not report its port")
                     port = sender.stdout.readline().strip()
                     if not port.isdigit():
                         raise RuntimeError("Local Tsunami sender failed to start")
                     with self.forward_remote(int(port), cancel) as forwarded, \
-                            tempfile.TemporaryFile() as output, \
+                            capture() as output, \
                             self.remote_process(f"forwarded_port={forwarded}\n" + script,
                                                 secret, output, "upload") as process:
                         try:
@@ -896,7 +892,7 @@ class RemoteSession:
             fi
             ln -T -- "$stage/download" {name}
         """
-        with tempfile.TemporaryFile() as output:
+        with capture() as output:
             with self.remote_process(script, secret, output, "upload") as process:
                 offset = 0
                 while process.poll() is None:
@@ -904,7 +900,7 @@ class RemoteSession:
                         raise RuntimeError("Cancelled")
                     if progress is not None:
                         # The receiver's progress lines arrive in the output file through SSH.
-                        data = os.pread(output.fileno(), 1 << 20, offset)
+                        data = pread(output, 1 << 20, offset)
                         complete = data.rfind(b"\n") + 1
                         offset += complete
                         for line in data[:complete].split(b"\n"):
@@ -919,7 +915,7 @@ class RemoteSession:
     def close(self):
         try:
             if Path(self.control).exists():
-                run_client(["ssh", *self.ssh_options, "-S", self.control, "-O", "exit", "--", self.target],
+                run_client([*SSH, *self.ssh_options, "-S", self.control, "-O", "exit", "--", self.target],
                            Event(), timeout=5)
         finally:
             self.temp.cleanup()

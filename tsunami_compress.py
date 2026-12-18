@@ -18,6 +18,8 @@ import shlex
 import shutil
 import subprocess
 
+from tsunami_platform import pread
+
 MIN_SIZE = 10 << 20         # files smaller than this are never compressed
 WORTHWHILE = 0.90           # the compressed copy must be at most this fraction of the original
 RUNNING_LIMIT = 0.95        # stop compressing once the running ratio is worse than this
@@ -74,7 +76,7 @@ def sample_ratio(tool, path, size):
     """How well samples from across the file compress, as a fraction of their size."""
     last = max(0, size // SAMPLE_SIZE - 1)
     with open(path, "rb") as stream:
-        data = b"".join(os.pread(stream.fileno(), SAMPLE_SIZE, (last * index // (SAMPLES - 1)) * SAMPLE_SIZE)
+        data = b"".join(pread(stream, SAMPLE_SIZE, (last * index // (SAMPLES - 1)) * SAMPLE_SIZE)
                         for index in range(SAMPLES))
     packed = subprocess.run(TOOLS[tool]["compress"], input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True).stdout

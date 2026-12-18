@@ -12,6 +12,9 @@ ring = "0.17"
 libc = "0.2"
 socket2 = { version = "0.5", features = ["all"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock"] }
+
 [[bin]]
 name = "tsunami"
 path = "src/bin/tsunami.rs"

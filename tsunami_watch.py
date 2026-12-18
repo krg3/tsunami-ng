@@ -7,7 +7,6 @@ trying failed files again, remembering what was sent, and sending reports.
 import argparse
 from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass, field
-import fcntl
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -25,6 +24,8 @@ from tsunami_folders import DEFAULT_IGNORE, Folder, signature
 from tsunami_manager import FileEntry, FileManager, Transfer, add_program_options, duration, find_programs, printable
 from tsunami_notify import REPORTS, SECURITY_PORTS, Apprise, Event, Mail, MailSettings, Notifier, addresses, plural
 from tsunami_profiles import Connection, ServerProfiles, parse_port
+from tsunami_platform import lock as lock_file
+from tsunami_ssh import SSH
 from tsunami_resume import ResumeStore
 
 CONNECT_DELAYS = (15, 30, 60, 120, 300, 600)    # seconds between attempts to reach a server
@@ -440,7 +441,7 @@ class Sender(FileManager):
         """Whether the SSH master is still there; it ends itself when the server stops answering."""
         if self.managed is None:
             return False
-        command = ["ssh", *self.managed.ssh_options, "-S", self.managed.control, "-O", "check", "--",
+        command = [*SSH, *self.managed.ssh_options, "-S", self.managed.control, "-O", "check", "--",
                    self.managed.target]
         try:
             return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -893,7 +894,7 @@ def only_one(state_dir):
     """Hold a lock while running; None if another process has it."""
     stream = open(state_dir / "watch.lock", "a+")
     try:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(stream, wait=False)
     except OSError:
         stream.close()
         return None
@@ -1040,8 +1041,10 @@ def main(argv=None):
             log = open_log(state_dir, echo=sys.stderr.isatty() or "JOURNAL_STREAM" in os.environ
                            or args.command == "once")
             service = Service(settings, programs, state_dir, log)
-            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                signal.signal(number, service.stop)
+            # Windows has no SIGHUP.
+            for number in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+                if number is not None:
+                    signal.signal(number, service.stop)
             try:
                 return service.run(once=args.command == "once")
             except Exception:
