@@ -67,12 +67,35 @@ Copy-Item "engine\target\release\tsunami.exe", "engine\target\release\tsunamid.e
 foreach ($name in "tsunami", "tsunamid", "MANIFEST", "MANIFEST.sig") { Copy-Item (Join-Path $Remote $name) "$stage\remote" }
 $gnupg = Split-Path $gpgv
 Copy-Item $gpgv "$stage\gpg"
-Copy-Item "$gnupg\*.dll" "$stage\gpg"
+# Only the DLLs gpgv loads, and theirs in turn (GnuPG's folder has others, such as SQLite for
+# gpg's key database), found with Visual Studio's dumpbin; without it, every DLL there.
+$dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+if ($dumpbin) {
+    $needed = @{}
+    $todo = @($gpgv)
+    while ($todo.Count -gt 0) {
+        $file, $todo = $todo[0], @($todo | Select-Object -Skip 1)
+        foreach ($line in & $dumpbin.Source /nologo /dependents $file) {
+            $dll = $line.Trim()
+            if ($dll -match '\.dll$' -and -not $needed[$dll] -and (Test-Path (Join-Path $gnupg $dll))) {
+                $needed[$dll] = $true
+                $todo += (Join-Path $gnupg $dll)
+            }
+        }
+    }
+    foreach ($dll in $needed.Keys) { Copy-Item (Join-Path $gnupg $dll) "$stage\gpg" }
+    Write-Host "gpgv needs $($needed.Keys -join ', ')"
+} else {
+    Copy-Item "$gnupg\*.dll" "$stage\gpg"
+}
 Run $py @("-c", "from PIL import Image; Image.open(r'icons\tsunami-ng.png').save(r'$stage\tsunami-ng.ico', sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])")
 
 Write-Host "== Signature of the Linux programs"
-$env:PATH = "$stage\gpg;$env:PATH"
+# With the staged gpgv alone, and no other GnuPG on the PATH to lend it a DLL left out.
+$path = $env:PATH
+$env:PATH = "$stage\gpg;$env:SystemRoot\System32;$env:SystemRoot"
 Run $py @("-I", "tsunami_release.py", "check", "$stage\remote")
+$env:PATH = $path
 
 Write-Host "== PyInstaller"
 $env:TSUNAMI_NG_STAGE = $stage
