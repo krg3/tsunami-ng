@@ -2049,7 +2049,21 @@ def handle_termination(signum, frame):
     raise KeyboardInterrupt
 
 
+class ShowVersion(argparse.Action):
+    """--version: the version and build number of the programs this copy uploads to servers.
+    The build number counts git commits, so of two copies the one with the higher is newer."""
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from tsunami_release import local_version
+        manifest = local_version()
+        parser.exit(message=f"tsunami-ng {manifest.version} build {manifest.build} ({manifest.commit})\n"
+                    if manifest else "tsunami-ng: unsigned build, no build number\n")
+
+
 def add_program_options(parser):
+    parser.add_argument("--version", action=ShowVersion, help="show the version and build number, and exit")
     parser.add_argument("--client", help="path to the built tsunami client")
     parser.add_argument("--server-binary", type=Path, help="local Linux tsunamid binary to upload")
     parser.add_argument("--remote-client-binary", type=Path, help="local Linux tsunami receiver to upload")

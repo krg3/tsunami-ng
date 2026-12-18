@@ -556,7 +556,14 @@ class SitePane:
             self.manager.enqueue(self.remote, entry)
 
     def button_press(self, view, event):
-        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != Gdk.BUTTON_SECONDARY:
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        if event.button == Gdk.BUTTON_PRIMARY:
+            # A click on the empty space below the rows clears the selection.
+            if view.get_path_at_pos(int(event.x), int(event.y)) is None:
+                view.get_selection().unselect_all()
+            return False
+        if event.button != Gdk.BUTTON_SECONDARY:
             return False
         select_for_menu(view, event)
         self.context_menu(event)
@@ -580,9 +587,25 @@ class SitePane:
         return (selected[0] if self.manager.can_change(self.remote) and len(selected) == 1
                 and selected[0].name != ".." else None)
 
+    def openable(self):
+        """The selected local files, which Open hands to their default applications."""
+        if self.remote:
+            return []
+        return [self.manager.local_dir / entry.name for entry in self.selected()
+                if not entry.directory and entry.name != ".."]
+
+    def open_with_default(self):
+        for path in self.openable():
+            try:
+                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(str(path)).get_uri(), None)
+            except GLib.Error as error:
+                self.manager.log(f"Could not open {path}: {error.message}")
+
     def context_menu(self, event):
         menu = Gtk.Menu()
-        items = (("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.get_sensitive()),
+        opening = () if self.remote else (("Open", self.open_with_default, bool(self.openable())), None)
+        items = (*opening,
+                 ("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.get_sensitive()),
                  ("Download now" if self.remote else "Upload now", self.copy_now, self.transfer.get_sensitive()),
                  ("Rename…", self.rename, self.renamable() is not None),
                  ("Delete…", self.delete, bool(self.deletable())),

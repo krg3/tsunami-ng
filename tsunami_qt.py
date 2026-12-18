@@ -202,6 +202,20 @@ def tree(columns, header=True):
     return view
 
 
+class ClearOnEmptyClick(QtCore.QObject):
+    """Clears a view's selection when the empty space below its rows is clicked."""
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        view.viewport().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QtCore.QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton
+                and self.view.itemAt(event.position().toPoint()) is None):
+            self.view.clearSelection()
+        return False
+
+
 def popup(menu, view, position):
     menu.exec(view.viewport().mapToGlobal(position))
 
@@ -349,6 +363,7 @@ class SitePane(W.QWidget):
 
         self.files = tree(["Name", "Size", "Type", "Modified"])
         self.files.setSelectionMode(W.QAbstractItemView.SelectionMode.ExtendedSelection)
+        ClearOnEmptyClick(self.files)
         self.files.setSortingEnabled(True)
         self.files.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.files.header().setStretchLastSection(False)
@@ -478,7 +493,9 @@ class SitePane(W.QWidget):
         if item is None:
             self.files.clearSelection()
         menu = W.QMenu(self)
-        for entry in (("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.isEnabled()),
+        opening = () if self.remote else (("Open", self.open_with_default, bool(self.openable())), None)
+        for entry in (*opening,
+                      ("Queue download" if self.remote else "Queue upload", self.copy, self.transfer.isEnabled()),
                       ("Download now" if self.remote else "Upload now", self.copy_now, self.transfer.isEnabled()),
                       ("Rename…", self.rename, self.renamable() is not None),
                       ("Delete…", self.delete, bool(self.deletable())),
@@ -490,6 +507,18 @@ class SitePane(W.QWidget):
             text, action, enabled = entry
             menu.addAction(text, action).setEnabled(enabled)
         popup(menu, self.files, position)
+
+    def openable(self):
+        """The selected local files, which Open hands to their default applications."""
+        if self.remote:
+            return []
+        return [self.manager.local_dir / entry.name for entry in self.selected()
+                if not entry.directory and entry.name != ".."]
+
+    def open_with_default(self):
+        for path in self.openable():
+            if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
+                self.manager.log(f"Could not open {path}: no application is set for this kind of file")
 
     def rename(self):
         entry = self.renamable()

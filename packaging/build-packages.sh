@@ -36,13 +36,18 @@ family() {
     esac
 }
 
+# The programs uploaded to servers are built and signed here, where the release key is, and
+# go into the packages as they are: the containers only check them.
+make -C "$root" -f Makefile.tui sign
+
 # The source tarball: tracked and new files that exist (deletions need not be committed
-# yet), without build output or old archives.
+# yet), without build output, old archives or the secret key, and with the signed programs.
 mkdir -p "$root/dist"
 tarball="$root/dist/tsunami-ng-$version.tar.gz"
-(cd "$root" && git ls-files -co --exclude-standard -z |
-    xargs -0 sh -c 'for f; do [ -e "$f" ] && printf "%s\0" "$f"; done; :' sh |
-    grep -zv -e '^dist/' -e '\.tar\.gz$' |
+(cd "$root" && { git ls-files -co --exclude-standard -z |
+        xargs -0 sh -c 'for f; do [ -e "$f" ] && printf "%s\0" "$f"; done; :' sh |
+        grep -zv -e '^dist/' -e '\.tar\.gz$' -e '^keys/private/'
+        printf '%s\0' remote/tsunami remote/tsunamid remote/MANIFEST remote/MANIFEST.sig; } |
     tar --null -T - --transform "s,^,tsunami-ng-$version/," -czf "$tarball")
 echo "Source: $tarball"
 

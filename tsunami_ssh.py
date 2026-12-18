@@ -1,7 +1,5 @@
 """Browse and provision a Tsunami peer over a managed OpenSSH connection."""
 from contextlib import contextmanager
-from functools import cache
-import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -17,6 +15,7 @@ from threading import Event
 import time
 
 from tsunami_compress import (REMOTE_TOOLS, Skipped, remote_compress_script, remote_install_script)
+from tsunami_release import MANIFEST, PROGRAMS, SIGNATURE, ReleaseError, candidates, check_newer, load_release
 from tsunami_sftp import list_directory, walk_directory
 from tsunami_stream import CHECK_TAR
 
@@ -24,6 +23,22 @@ WORK_MARKER = b"TSUNAMI-NG-WORK "
 
 
 PROGRESS_MARKER = b"TSUNAMI-NG-PROGRESS "
+# Lines a script's answer is read from. Anything else on its output is ignored, such as what a
+# server's shell startup files (~/.bashrc and the like) print on every SSH command.
+ANSWER_MARKER = "TSUNAMI-NG-ANSWER "
+
+
+def answers(output):
+    """The lines of a script's output marked as its answer, without the marker."""
+    return [line[len(ANSWER_MARKER):] for line in os.fsdecode(output).splitlines()
+            if line.startswith(ANSWER_MARKER)]
+
+
+def unexpected(output, limit=300):
+    """Output that was not an answer, to show in an error."""
+    text = "\n".join(line for line in os.fsdecode(output).splitlines()
+                     if not line.startswith(ANSWER_MARKER)).strip()
+    return text[:limit] + ("…" if len(text) > limit else "")
 RECEIVER_MARKER = b"TSUNAMI-NG-RECEIVER "
 
 
@@ -118,11 +133,90 @@ def transfer_name(name):
     return request
 
 
-@cache
-def versioned_name(prefix, binary):
-    """Name a remote copy after its contents, so a rebuilt binary is installed anew."""
-    digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()[:16]
-    return f"{prefix}-{digest}"
+# The programs run on a server, tsunami and tsunamid, are kept in ~/.tsunami-ng there, in a
+# folder for each build named as tsunami_release names it (r<build>-<digest>). On the first
+# connection to a server this process makes, the newest signed build there that is at least
+# as new as ours is checked, by the SHA-256 of its programs, and used; if there is none, ours
+# is uploaded. Every other build is then removed: only the latest is needed. Later connections
+# to the same server only see that the build checked is still there.
+
+CHECKED = {}    # (SSH target, SSH port) -> the folder of the build checked on that server
+
+LIST_BUILDS = """
+set -eu
+umask 077
+dir="$HOME/.tsunami-ng"
+if [ -L "$dir" ]; then
+    echo "Remote ~/.tsunami-ng is a symbolic link" >&2
+    exit 1
+fi
+mkdir -p "$dir"
+printf 'TSUNAMI-NG-ANSWER machine %s\\n' "$(uname -m)"
+for entry in "$dir"/r[0-9]*-* "$dir"/u-*; do
+    if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+        printf 'TSUNAMI-NG-ANSWER build %s\\n' "${entry##*/}"
+    fi
+done
+"""
+
+
+def build_check_script(name):
+    """Prints "<program> <sha256>" for each program of the build in ~/.tsunami-ng/name, or
+    "invalid" if it is missing, not executable or not a plain file."""
+    return f"""
+set -eu
+dir="$HOME/.tsunami-ng/{name}"
+if [ ! -d "$dir" ] || [ -L "$dir" ]; then echo 'TSUNAMI-NG-ANSWER invalid'; exit 0; fi
+cd "$dir"
+for program in {' '.join(PROGRAMS)}; do
+    if [ ! -f "$program" ] || [ -L "$program" ] || [ ! -x "$program" ]; then echo 'TSUNAMI-NG-ANSWER invalid'; exit 0; fi
+done
+if command -v sha256sum >/dev/null 2>&1; then hash() {{ sha256sum < "$1"; }}
+elif command -v shasum >/dev/null 2>&1; then hash() {{ shasum -a 256 < "$1"; }}
+elif command -v openssl >/dev/null 2>&1; then hash() {{ openssl dgst -sha256 -r < "$1"; }}
+else
+    echo "The server has no sha256sum, shasum or openssl to check its Tsunami programs with" >&2
+    exit 1
+fi
+for program in {' '.join(PROGRAMS)}; do
+    printf 'TSUNAMI-NG-ANSWER %s %s\n' "$program" "$(hash "$program" | cut -c1-64)"
+done
+"""
+
+
+def build_present_script(name):
+    tests = " && ".join(f'[ -f "$dir/{p}" ] && [ ! -L "$dir/{p}" ] && [ -x "$dir/{p}" ]' for p in PROGRAMS)
+    return f'dir="$HOME/.tsunami-ng/{name}"; if [ -d "$dir" ] && [ ! -L "$dir" ] && {tests}; then echo \'TSUNAMI-NG-ANSWER yes\'; fi'
+
+
+def build_install_script(upload, name):
+    """Move an uploaded build into place as ~/.tsunami-ng/name, replacing a damaged copy."""
+    return f"""
+set -eu
+cd "$HOME/.tsunami-ng"
+chmod 700 {upload} {' '.join(f'{upload}/{p}' for p in PROGRAMS)}
+for file in {MANIFEST} {SIGNATURE}; do
+    if [ -f {upload}/$file ]; then chmod 600 {upload}/$file; fi
+done
+if [ -e {name} ] || [ -L {name} ]; then rm -rf -- {name}; fi
+# Another connection may have put the same build in place meanwhile; it is checked after.
+mv -T -- {upload} {name} 2>/dev/null || rm -rf -- {upload}
+"""
+
+
+def build_cleanup_script(keep):
+    """Remove every build in ~/.tsunami-ng but keep, older copies named after their hash
+    included, and uploads abandoned more than an hour ago."""
+    return f"""
+cd "$HOME/.tsunami-ng" 2>/dev/null || exit 0
+for entry in r[0-9]*-* u-* tsunami-???????????????? tsunamid-????????????????; do
+    if [ "$entry" != {keep} ] && {{ [ -e "$entry" ] || [ -L "$entry" ]; }}; then
+        rm -rf -- "$entry"
+    fi
+done
+find . -maxdepth 1 -name '.upload-*' -mmin +60 -exec rm -rf -- {{}} + 2>/dev/null
+:
+"""
 
 
 @contextmanager
@@ -157,12 +251,13 @@ class RemoteSession:
     def __init__(self, target, port, server_binary, client_binary, *, ssh_port=None):
         self.target = target
         self.port = port
+        self.ssh_port = ssh_port
         self.ssh_options = ["-o", f"Port={ssh_port}"] if ssh_port is not None else []
         self.server_binary = server_binary
         self.client_binary = client_binary
         self.temp = tempfile.TemporaryDirectory(prefix="tsunami-ssh-", dir="/tmp")
         self.control = str(Path(self.temp.name) / "control")
-        self.binaries = set()
+        self.build = None       # the folder in ~/.tsunami-ng of the programs to run, once known
         self.tools = None       # compression tools the server has, once asked
         self.tar = None         # whether the server has tar for small-file streams, once asked
         self.machine = None     # the server's machine type, once asked (see helper)
@@ -244,9 +339,9 @@ class RemoteSession:
         for path in %s; do
             if digest=$(sum256 "$path" </dev/null 2>/dev/null); then
                 digest=${digest#\\}
-                printf '%%.64s\n' "$digest"
+                printf 'TSUNAMI-NG-ANSWER %%.64s\n' "$digest"
             else
-                echo -
+                echo 'TSUNAMI-NG-ANSWER -'
             fi
         done
     """
@@ -256,9 +351,11 @@ class RemoteSession:
         safe = [path if path.startswith("/") else "./" + path for path in map(str, paths)]
         script = self.CHECKSUM_SCRIPT % " ".join(shlex.quote(path) for path in safe)
         output, _ = run_client(self.ssh(script), cancel)
-        digests = os.fsdecode(output).split()
+        digests = [line.strip() for line in answers(output)]
         if len(digests) != len(safe):
-            raise RuntimeError("The server answered with the wrong number of checksums")
+            other = unexpected(output)
+            raise RuntimeError(f"The server answered with {len(digests)} checksums for {len(safe)} files"
+                               + (f"; it also printed: {other}" if other else ""))
         return [None if digest == "-" else digest.lower() for digest in digests]
 
     SAMPLE_SCRIPT = r"""
@@ -305,59 +402,88 @@ class RemoteSession:
                                     f"it has builds for {', '.join(HELPER_MACHINES)}")
         return build
 
-    def provision(self, name, binary, cancel):
-        if name in self.binaries:
-            return
-        check = f"""
-            set -eu
-            umask 077
-            dir="$HOME/.tsunami-ng"
-            if [ -L "$dir" ]; then
-                echo "Remote ~/.tsunami-ng is a symbolic link" >&2
-                exit 1
-            fi
-            mkdir -p "$dir"
-            if [ -f "$dir/{name}" ] && [ -x "$dir/{name}" ]; then
-                printf installed
-            elif [ -e "$dir/{name}" ] || [ -L "$dir/{name}" ]; then
-                echo "Remote ~/.tsunami-ng/{name} exists but is not executable" >&2
-                exit 1
-            else
-                printf missing
-            fi
-        """
-        status, _ = run_client(self.ssh(check), cancel, timeout=15)
-        if status == b"missing":
-            self.install(name, binary, cancel)
-        elif status != b"installed":
-            raise RuntimeError(f"Unexpected response while checking for remote {name}")
-        self.binaries.add(name)
+    def release(self, cancel):
+        """Our own build of the programs to upload, checked (see tsunami_release)."""
+        client = self.helper(self.client_binary, cancel)
+        server = self.helper(self.server_binary, cancel)
+        if client.name != "tsunami" or server.name != "tsunamid" or client.parent != server.parent:
+            raise ReleaseError(f"tsunami and tsunamid must be in one folder, with their signed MANIFEST "
+                               f"(given {client} and {server})")
+        return load_release(client.parent)
 
-    def install(self, name, binary, cancel):
-        if not binary.is_file():
-            raise FileNotFoundError(f"Build or supply a Linux {name} binary (looked for {binary})")
-        if "\n" in binary.name or "\r" in binary.name:
-            raise ValueError("The local binary path cannot contain a newline")
-        basename = binary.name.replace("\\", "\\\\").replace('"', '\\"')
+    def programs(self, cancel):
+        """The folder in ~/.tsunami-ng on the server with the tsunami and tsunamid to run."""
+        if self.build:
+            return self.build
+        key = (self.target, self.ssh_port)
+        known = CHECKED.get(key)
+        if known:
+            output, _ = run_client(self.ssh(build_present_script(known)), cancel, timeout=15)
+            if answers(output) == ["yes"]:
+                self.build = known
+                return known
+        output, _ = run_client(self.ssh(LIST_BUILDS), cancel, timeout=15)
+        names = []
+        for line in answers(output):
+            kind, _, value = line.partition(" ")
+            if kind == "machine":
+                self.machine = value
+            elif kind == "build":
+                names.append(value)
+        release = self.release(cancel)
+        chosen = None
+        for name in candidates(release, names):
+            hashes = self.build_hashes(name, cancel)
+            if name == release.name:
+                chosen = name if hashes == release.hashes else None
+                break
+            try:
+                check_newer(name, self.read_build_file(name, MANIFEST, cancel),
+                            self.read_build_file(name, SIGNATURE, cancel), self.machine, hashes or {})
+            except RuntimeError:
+                if cancel.is_set():
+                    raise
+                continue        # damaged or not ours: the next one, or our own
+            chosen = name
+            break
+        if chosen is None:
+            self.install(release, cancel)
+            if self.build_hashes(release.name, cancel) != release.hashes:
+                raise RuntimeError("The Tsunami programs uploaded to the server are not the ones sent")
+            chosen = release.name
+        if release.signed:
+            try:
+                run_client(self.ssh(build_cleanup_script(chosen)), cancel, timeout=30)
+            except RuntimeError:
+                if cancel.is_set():
+                    raise
+        CHECKED[key] = self.build = chosen
+        return chosen
+
+    def build_hashes(self, name, cancel):
+        """{program: SHA-256} of a build on the server, or None if it is not all there."""
+        output, _ = run_client(self.ssh(build_check_script(name)), cancel, timeout=60)
+        hashes = dict(line.split(" ", 1) for line in answers(output) if " " in line)
+        return hashes if set(hashes) == set(PROGRAMS) else None
+
+    def read_build_file(self, name, file, cancel):
+        output, _ = run_client(self.ssh(f'cat -- "$HOME/.tsunami-ng/{name}/{file}"'), cancel, timeout=15)
+        return output
+
+    def install(self, release, cancel):
+        """Upload our build to the server, as ~/.tsunami-ng/<release.name>."""
         upload = ".tsunami-ng/.upload-" + secrets.token_hex(12)
-        batch = f'put "./{basename}" "{upload}"\n'.encode(errors="surrogateescape")
+        batch = f"mkdir {upload}\n" + "".join(f'put "./{local.name}" "{upload}/{name}"\n'
+                                              for local, name in release.files())
         try:
             run_client(
                 ["sftp", *self.ssh_options, "-b", "-", "-o", f"ControlPath={self.control}", "-o", "BatchMode=yes",
                  "-o", "ProxyCommand=false", "--", self.target],
-                cancel, input_data=batch, cwd=binary.parent, timeout=60,
+                cancel, input_data=batch.encode(), cwd=release.folder, timeout=120,
             )
-            install = f"""
-                set -eu
-                cd "$HOME"
-                chmod 700 {upload}
-                if ! ln -T {upload} .tsunami-ng/{name}; then
-                    test -f .tsunami-ng/{name} && test -x .tsunami-ng/{name}
-                fi
-            """
-            run_client(self.ssh(install), cancel, timeout=15)
+            run_client(self.ssh(build_install_script(upload.split("/", 1)[1], release.name)), cancel, timeout=15)
         finally:
-            run_client(self.ssh(f'cd "$HOME" && rm -f {upload}'), Event(), timeout=5)
+            run_client(self.ssh(f'cd "$HOME" && rm -rf -- {upload}'), Event(), timeout=5)
 
     @contextmanager
     def remote_process(self, script, secret, errors, direction):
@@ -443,10 +569,7 @@ class RemoteSession:
             if not source.is_absolute() or "\n" in str(source) or "\r" in str(source):
                 raise ValueError(f"Cannot serve {source} over Tsunami")
         files = " ".join(shlex.quote(str(source)) for source in sources)
-        # provision() keeps whatever copy is installed, so name each build by its contents.
-        server_binary = self.helper(self.server_binary, cancel)
-        daemon = versioned_name("tsunamid", server_binary)
-        self.provision(daemon, server_binary, cancel)
+        daemon = f"{self.programs(cancel)}/tsunamid"
         secret = secrets.token_hex(32)
         script = f"""
             receiver=${{SSH_CONNECTION%% *}}
@@ -516,10 +639,7 @@ class RemoteSession:
         transfer_name(destination.name)
         if source.stat().st_size != size:
             raise OSError("Local file size changed after it was queued")
-        # provision() keeps whatever copy is installed, so name each build by its contents.
-        client_binary = self.helper(self.client_binary, cancel)
-        self.receiver = versioned_name("tsunami", client_binary)
-        self.provision(self.receiver, client_binary, cancel)
+        self.receiver = f"{self.programs(cancel)}/tsunami"
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
         command = [local_server, "--managed", "--punch-first", "--port=0", f"--upload-receiver={receiver}", request]
@@ -682,9 +802,7 @@ class RemoteSession:
         for source in sources:
             if not source.is_absolute() or "\n" in str(source) or "\r" in str(source):
                 raise ValueError(f"Cannot serve {source} over Tsunami")
-        client_binary = self.helper(self.client_binary, cancel)
-        self.receiver = versioned_name("tsunami", client_binary)
-        self.provision(self.receiver, client_binary, cancel)
+        self.receiver = f"{self.programs(cancel)}/tsunami"
         receiver = socket.gethostbyname(self.host)
         secret = secrets.token_hex(32)
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tsunami-ng"

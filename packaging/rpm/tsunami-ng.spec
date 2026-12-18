@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           tsunami-ng
-Version:        %{?pkg_version}%{!?pkg_version:2.6}
+Version:        %{?pkg_version}%{!?pkg_version:3.3}
 Release:        1%{?dist}
 Summary:        Fast file transfers over encrypted UDP
 License:        GPL-3.0-or-later
@@ -14,6 +14,7 @@ BuildRequires:  cargo
 BuildRequires:  rust >= 1.75
 BuildRequires:  make
 BuildRequires:  python3
+BuildRequires:  /usr/bin/gpgv
 %if 0%{?suse_version}
 BuildRequires:  glibc-devel-static
 %else
@@ -23,6 +24,7 @@ BuildRequires:  glibc-static
 Requires:       python3 >= 3.9
 Requires:       openssh-clients
 Requires:       tar
+Requires:       /usr/bin/gpgv
 Recommends:     zstd
 Suggests:       lz4
 Recommends:     python3-watchdog
@@ -54,8 +56,8 @@ resumable transfers, optional compression and SHA-256 verification.
 
 %build
 make -f Makefile.tui tui
-# The copies uploaded to servers are static, so they run on older systems too.
-make -f Makefile.tui remote
+# The copies uploaded to servers come built and signed (build-packages.sh); check them.
+make -f Makefile.tui check-remote
 
 %check
 make -f Makefile.tui test

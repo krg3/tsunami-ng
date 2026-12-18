@@ -10,8 +10,8 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	$(MAKE) -f Makefile.tui tui
-	# The copies uploaded to servers are static, so they run on older systems too.
-	$(MAKE) -f Makefile.tui remote
+	# The copies uploaded to servers come built and signed (build-packages.sh); check them.
+	$(MAKE) -f Makefile.tui check-remote
 
 override_dh_auto_test:
 	$(MAKE) -f Makefile.tui test
@@ -23,4 +23,5 @@ override_dh_python3:
 	dh_python3 usr/lib/tsunami-ng
 
 override_dh_auto_clean:
-	rm -rf bin remote engine/target debian/cargo-home
+	# remote/ holds the signed programs from the source archive, which cannot be rebuilt here.
+	rm -rf bin engine/target debian/cargo-home

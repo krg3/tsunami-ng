@@ -17,6 +17,7 @@ bin/tsunamid: bin/tsunami
 # Statically linked copies for the file managers to upload to servers. A server may run
 # an older Linux than the one these are built on, and a static program needs none of its
 # libraries. They only use numeric addresses, which static glibc resolves without NSS.
+STRIP ?= strip
 remote_target ?= $(shell rustc -vV | sed -n 's/^host: //p')
 static_dir = engine/target/static/$(remote_target)/release
 
@@ -28,8 +29,23 @@ remote/tsunami: $(engine_sources)
 		--manifest-path engine/Cargo.toml --target $(remote_target) --target-dir engine/target/static
 	mkdir -p remote
 	install -m 755 $(static_dir)/tsunami $(static_dir)/tsunamid remote/
+	# Debian's dh_strip and RPM's brp-strip-comment-note remove .comment, which would change
+	# the signed programs; without it, the strip tools of packagers leave them as they are.
+	$(STRIP) -R .comment remote/tsunami remote/tsunamid
 
 remote/tsunamid: remote/tsunami
+
+# Programs are only uploaded with a MANIFEST signed by the release key (see tsunami_release.py).
+# sign writes it for the build in remote/, with the build number from git; it needs the
+# secret key in keys/private/ (packaging/make-signing-key.sh). Packages are built from programs
+# built and signed here, as the key never leaves this machine: check-remote, in their recipes,
+# only checks them.
+.PHONY: sign check-remote
+sign: remote
+	sh packaging/sign-remote.sh remote
+
+check-remote:
+	python3 -I tsunami_release.py check remote
 
 .PHONY: test
 test:
@@ -52,7 +68,7 @@ PYCOMPILE ?= 1     # Debian packages leave byte-compiling to dh_python3
 
 .PHONY: install
 install:
-	install -d $(DESTDIR)$(pkglibdir)/bin $(DESTDIR)$(pkglibdir)/remote \
+	install -d $(DESTDIR)$(pkglibdir)/bin $(DESTDIR)$(pkglibdir)/remote $(DESTDIR)$(pkglibdir)/keys \
 		$(DESTDIR)$(pkglibdir)/icons $(DESTDIR)$(bindir)
 	install -m 644 $(python_modules) $(DESTDIR)$(pkglibdir)/
 	install -m 755 tsunami-ng tsunami-ng-gui tsunami-ng-watch $(DESTDIR)$(pkglibdir)/
@@ -60,6 +76,8 @@ install:
 		$(DESTDIR)$(pkglibdir)/tsunami-ng-watch
 	install -m 755 bin/tsunami bin/tsunamid $(DESTDIR)$(pkglibdir)/bin/
 	if [ -f remote/tsunami ]; then install -m 755 remote/tsunami remote/tsunamid $(DESTDIR)$(pkglibdir)/remote/; fi
+	if [ -f remote/MANIFEST ]; then install -m 644 remote/MANIFEST remote/MANIFEST.sig $(DESTDIR)$(pkglibdir)/remote/; fi
+	install -m 644 keys/release-key.gpg $(DESTDIR)$(pkglibdir)/keys/
 	install -m 644 icons/tsunami-ng.png $(DESTDIR)$(pkglibdir)/icons/
 	ln -sf $(pkglibdir)/tsunami-ng $(DESTDIR)$(bindir)/tsunami-ng
 	ln -sf $(pkglibdir)/tsunami-ng-gui $(DESTDIR)$(bindir)/tsunami-ng-gui

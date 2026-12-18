@@ -1,13 +1,13 @@
 # Maintainer: krg3 <krg3@users.noreply.github.com>
 pkgname=tsunami-ng
-pkgver=2.6
+pkgver=3.3
 pkgrel=1
 pkgdesc="Fast file transfers over encrypted UDP"
 arch=('x86_64' 'aarch64')
 url="https://github.com/krg3/tsunami-ng"
 license=('GPL-3.0-or-later')
-depends=('python' 'openssh' 'tar')
-makedepends=('gcc' 'make' 'rust')
+depends=('python' 'openssh' 'tar' 'gnupg')
+makedepends=('gcc' 'make' 'rust' 'gnupg')
 optdepends=('python-gobject: GTK desktop interface'
             'gtk3: GTK desktop interface'
             'pyside6: Qt desktop interface'
@@ -24,8 +24,8 @@ sha256sums=('SKIP')
 build() {
   cd "$pkgname-$pkgver"
   make -f Makefile.tui tui
-  # The copies uploaded to servers are static, so they run on older systems too.
-  make -f Makefile.tui remote
+  # The copies uploaded to servers come built and signed (build-packages.sh); check them.
+  make -f Makefile.tui check-remote
 }
 
 check() {
