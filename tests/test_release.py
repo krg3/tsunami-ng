@@ -259,3 +259,26 @@ class Releases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class LoginShell(unittest.TestCase):
+    """The server's SSH runs each command with the account's login shell; the scripts are for sh."""
+
+    def test_scripts_run_with_sh_whatever_the_login_shell(self):
+        from tsunami_ssh import LIST_BUILDS, posix_shell
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / ".tsunami-ng").mkdir()
+            # bash with failglob stops at a pattern nothing matches, as zsh does by default.
+            login_shell = ["env", f"HOME={home}", "bash", "-O", "failglob", "-c"]
+            plain = subprocess.run([*login_shell, LIST_BUILDS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertIn(b"no match", plain.stderr)
+            wrapped = subprocess.run([*login_shell, posix_shell(LIST_BUILDS)], stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE)
+            self.assertEqual((wrapped.returncode, wrapped.stderr), (0, b""))
+
+    def test_quoting_survives(self):
+        from tsunami_ssh import posix_shell
+        script = """printf '%s|' "it's" 'a "b"' \\\\ "$((1 + 2))"; echo"""
+        output = subprocess.run(["bash", "-c", posix_shell(script)], stdout=subprocess.PIPE).stdout
+        self.assertEqual(output, subprocess.run(["sh", "-c", script], stdout=subprocess.PIPE).stdout)

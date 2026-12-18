@@ -36,6 +36,14 @@ PROGRESS_MARKER = b"TSUNAMI-NG-PROGRESS "
 ANSWER_MARKER = "TSUNAMI-NG-ANSWER "
 
 
+def posix_shell(script):
+    """A command running script with sh, whatever the account's login shell, which is what
+    the server's SSH runs a command with. The scripts here are written for sh, and other
+    shells read them otherwise: zsh, for one, stops at a pattern no file matches ("no
+    matches found"), where sh leaves it as written for the script to test."""
+    return f"exec sh -c {shlex.quote(script)}"
+
+
 def answers(output):
     """The lines of a script's output marked as its answer, without the marker."""
     return [line[len(ANSWER_MARKER):] for line in os.fsdecode(output).splitlines()
@@ -301,7 +309,11 @@ class RemoteSession:
                 raise RuntimeError(read_output(errors) or f"SSH exited with status {process.returncode}")
 
     def ssh(self, *arguments, subsystem=False):
+        """The ssh command running arguments (a shell script) on the server, or with subsystem,
+        that subsystem (sftp)."""
         options = ["-s"] if subsystem else []
+        if not subsystem and arguments:
+            arguments = (posix_shell(" ".join(arguments)),)
         return [*SSH, *self.ssh_options, "-T", "-S", self.control, "-o", "BatchMode=yes",
                 "-o", "ProxyCommand=false", *options, "--", self.target, *arguments]
 
