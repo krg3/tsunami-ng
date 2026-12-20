@@ -29,7 +29,7 @@ from tsunami_platform import pread, private_folder, wait_readable
 from tsunami_resume import (MIN_RESUME, SAMPLE, ResumeStore, local_samples, partial_name, remote_partial,
                             resume_key, sample_offsets)
 from tsunami_sftp import Tree
-from tsunami_ssh import RemoteSession, progress_line, run_client, transfer_name
+from tsunami_ssh import Reconnected, RemoteSession, progress_line, run_client, transfer_name
 from tsunami_stream import (STREAM_BYTES, STREAM_FILES, STREAM_MAX_SIZE, STREAM_NAME_BYTES, StreamUnavailable,
                             download_stream, name_bytes, run_streams, streamable, upload_stream)
 
@@ -64,6 +64,10 @@ GUI_THEMES = ("system", "light", "dark")
 TERMINAL_THEMES = ("classic", "catppuccin", "gruvbox", "tokyonight", "dracula", "nord", "solarized")
 TOOLKITS = ("auto", "gtk", "qt")    # desktop interface; auto picks Qt on KDE Plasma and similar desktops
 
+# Times a transfer is queued again after the SSH connection is lost under it and a new login
+# replaces it, before it is given up as failed.
+MAX_RECONNECTS = 3
+
 # Transfer priorities from lowest to highest; a Transfer stores an index into this.
 PRIORITIES = ("Lowest", "Low", "Normal", "High", "Highest")
 NORMAL_PRIORITY = PRIORITIES.index("Normal")
@@ -92,6 +96,7 @@ class Transfer:
     resumed: int = 0    # bytes this transfer kept from an earlier attempt
     move: bool = False  # delete the original once the copy is checked (SHA-256) and matches
     move_root: str = "" # for a file moved with its folder: that folder, emptied folders go up to it
+    reconnects: int = 0 # times it was queued again after the SSH connection was lost under it
     samples: deque = field(default_factory=lambda: deque(maxlen=64), repr=False)
 
     RATE_WINDOW = 5.0   # seconds of samples the rate is averaged over
@@ -1743,11 +1748,11 @@ class FileManager:
         self.batch.max_rate = self.rate_cap(first.direction)
         self.start_job(first)
         if first.direction == "Get":
-            self.transfer_task = self.worker.submit(download_batch, self.client, self.managed, self.batch,
-                                                    self.cancel)
+            self.transfer_task = self.submit_transfer(download_batch, self.client, self.managed, self.batch,
+                                                      self.cancel)
         else:
-            self.transfer_task = self.worker.submit(upload_batch, self.managed, self.batch, self.local_server,
-                                                    self.cancel)
+            self.transfer_task = self.submit_transfer(upload_batch, self.managed, self.batch, self.local_server,
+                                                      self.cancel)
 
     def poll_tasks(self, start_next=True):
         self.finish_browse()
@@ -1768,6 +1773,8 @@ class FileManager:
                 for other in running:
                     other.status, other.done = "Queued", 0
                 self.log(f"Sending small files by Tsunami instead: {reason}")
+            except Reconnected as error:
+                self.resume_after_reconnect(running, error)
             except (OSError, ValueError, RuntimeError) as error:
                 if len(running) == 1:
                     self.fail_job(running[0], error)
@@ -1809,15 +1816,37 @@ class FileManager:
             return
         self.start_job(job)
         if job.entry.directory:
-            self.transfer_task = self.worker.submit(self.managed.make_directories, job.remote, self.cancel)
+            self.transfer_task = self.submit_transfer(self.managed.make_directories, job.remote, self.cancel)
         elif job.direction == "Get":
-            self.transfer_task = self.worker.submit(
+            self.transfer_task = self.submit_transfer(
                 download_file, self.client, job, self.host, self.port, self.cancel, job.record,
                 self.rate_cap("Get"))
         else:
-            self.transfer_task = self.worker.submit(
+            self.transfer_task = self.submit_transfer(
                 self.managed.upload, job.local, PurePosixPath(job.remote),
                 job.entry.size, self.local_server, self.cancel, job.record)
+
+    def submit_transfer(self, action, *arguments):
+        """Run a transfer on the worker; over SSH, one the lost connection stopped ends in
+        Reconnected once a new login has replaced the connection (see resume_after_reconnect)."""
+        if self.managed is None:
+            return self.worker.submit(action, *arguments)
+        return self.worker.submit(self.managed.guarded, self.cancel, action, *arguments)
+
+    def resume_after_reconnect(self, running, error):
+        """Queue again the transfers the SSH connection was lost under, now that it is back;
+        a partial file kept is carried on from. A transfer that keeps losing it fails."""
+        again = [job for job in running if job.reconnects < MAX_RECONNECTS]
+        for job in running:
+            if job.reconnects < MAX_RECONNECTS:
+                job.reconnects += 1
+                job.status, job.done, job.note = "Queued", 0, ""
+            else:
+                self.fail_job(job, f"The SSH connection was lost {MAX_RECONNECTS + 1} times during "
+                                   f"the transfer: {error}")
+        names = again[0].name if len(again) == 1 else f"{len(again)} transfers"
+        self.log(f"The SSH connection to {self.ssh_target} was lost and has been opened again"
+                 + (f"; resuming {names}" if again else ""), str(error))
 
     def next_job(self):
         """The queued job with the highest priority; the earliest queued among equals. Files

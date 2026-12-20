@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from threading import Event
+from threading import Event, Lock
 import time
 
 import tsunami_debug
@@ -270,6 +270,21 @@ case "$punch" in *[!0-9.]*) punch= ;; esac
 # Machine types the macOS app carries Linux programs for, as uname -m names them.
 HELPER_MACHINES = ("x86_64", "aarch64")
 
+# How long a command through the SSH connection may take to show that the connection still
+# works, after something failed.
+PROBE_TIMEOUT = 10
+# Seconds to wait before each attempt to log in again once the connection is found gone: the
+# network it went with (a VPN turned off, Wi-Fi changed) may take a moment to settle.
+RELOGIN_DELAYS = (0, 2, 5, 10, 20)
+# Failures that logging in again a moment later would not mend.
+LOGIN_REFUSALS = ("permission denied", "host key verification failed", "login cancelled",
+                  "remote host identification has changed")
+
+
+class Reconnected(RuntimeError):
+    """An action failed because the SSH connection was lost; a new login has replaced it, so
+    the action may be run again."""
+
 
 class RemoteSession:
     def __init__(self, target, port, server_binary, client_binary, *, ssh_port=None):
@@ -286,19 +301,33 @@ class RemoteSession:
         self.tar = None         # whether the server has tar for small-file streams, once asked
         self.machine = None     # the server's machine type, once asked (see helper)
         self.sftp = SftpSession(lambda: self.ssh("sftp", subsystem=True))     # for listings and changes
+        self.askpass = None     # the program that asked for the login's password, if any
+        self.logins = 0         # successful logins, so a failure can tell it came before a new one
+        self.lost = False       # the connection went and logging in again has failed so far
+        self.relogin = Lock()   # one new login at a time, whichever thread found the connection gone
+
+    def master_command(self, batch=False):
+        return [*SSH, *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
+                "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10",
+                *(["-o", "BatchMode=yes"] if batch else []), "--", self.target]
 
     def authenticate(self, cancel=None, askpass=None):
-        command = [*SSH, *self.ssh_options, "-M", "-N", "-f", "-S", self.control, "-o", "ControlPersist=no",
-                   "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
-                   "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10", "--", self.target]
+        self.askpass = askpass
         if not askpass:
-            subprocess.run(command, check=True)
-            return
+            subprocess.run(self.master_command(), check=True)
+        else:
+            self.start_master(cancel, self.askpass_environment())
+        self.logins += 1
 
-        env = {**os.environ, "SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force",
-               "TSUNAMI_NG_ASKPASS": "1"}
+    def askpass_environment(self):
+        return {**os.environ, "SSH_ASKPASS": str(self.askpass), "SSH_ASKPASS_REQUIRE": "force",
+                "TSUNAMI_NG_ASKPASS": "1"}
+
+    def start_master(self, cancel, env=None, batch=False):
+        """Log in in the background, with nothing asked on the terminal."""
         with capture() as errors, subprocess.Popen(
-            command, env=env, **new_group(), stdin=subprocess.DEVNULL,
+            self.master_command(batch), env=env, **new_group(), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=errors,
         ) as process:
             while process.poll() is None:
@@ -307,6 +336,74 @@ class RemoteSession:
                     raise RuntimeError("SSH login cancelled")
             if process.returncode:
                 raise RuntimeError(read_output(errors) or f"SSH exited with status {process.returncode}")
+
+    def responsive(self):
+        """Whether the SSH connection still runs commands. A connection whose network went
+        away (a VPN turned off, say) can take a while to fail by itself; this waits at most
+        PROBE_TIMEOUT seconds for an answer."""
+        try:
+            run_client(self.ssh("true"), Event(), timeout=PROBE_TIMEOUT)
+            return True
+        except (OSError, RuntimeError):
+            return False
+
+    def recover(self, cancel, logins):
+        """After an action begun with self.logins at logins failed: whether the SSH connection
+        has been replaced since, by another thread or here, because it had stopped working.
+        False if it still works, so the failure was the action's own. Raises if the connection
+        is gone and logging in again fails."""
+        with self.relogin:
+            if self.logins != logins:
+                return True
+            if cancel.is_set() or self.responsive():
+                return False
+            self.reconnect(cancel)
+            return True
+
+    def reconnect(self, cancel):
+        """Replace a connection that stopped working with a new login. While the network may
+        still be settling, try a few times; once that has failed, only once each time asked."""
+        tsunami_debug.log.info("SSH connection to %s stopped answering; logging in again", self.target)
+        self.sftp.close()
+        try:
+            run_client([*SSH, *self.ssh_options, "-S", self.control, "-O", "exit", "--", self.target],
+                       Event(), timeout=5)
+        except (OSError, RuntimeError):
+            pass
+        try:
+            Path(self.control).unlink()     # left by a master that did not exit: make room
+        except OSError:
+            pass
+        delays = RELOGIN_DELAYS[:1] if self.lost else RELOGIN_DELAYS
+        for attempt, delay in enumerate(delays):
+            if cancel.wait(delay):
+                raise RuntimeError("Cancelled")
+            try:
+                if self.askpass:
+                    self.start_master(cancel, self.askpass_environment())
+                else:   # the terminal is the interface's now: only keys and agents can log in
+                    self.start_master(cancel, batch=True)
+                break
+            except RuntimeError as error:
+                refused = any(text in str(error).lower() for text in LOGIN_REFUSALS)
+                if cancel.is_set() or refused or attempt == len(delays) - 1:
+                    self.lost = True
+                    raise RuntimeError(f"The SSH connection was lost and logging in again failed: {error}") \
+                        from error
+        self.lost = False
+        self.logins += 1
+        tsunami_debug.log.info("Logged in to %s again", self.target)
+
+    def guarded(self, cancel, action, *arguments):
+        """Run action(*arguments); if it fails because the SSH connection stopped working and a
+        new login replaced it, raise Reconnected, so that it can be run again."""
+        logins = self.logins
+        try:
+            return action(*arguments)
+        except (OSError, RuntimeError, ValueError) as error:
+            if isinstance(error, Reconnected) or cancel.is_set() or not self.recover(cancel, logins):
+                raise
+            raise Reconnected(str(error)) from error
 
     def ssh(self, *arguments, subsystem=False):
         """The ssh command running arguments (a shell script) on the server, or with subsystem,
@@ -324,7 +421,16 @@ class RemoteSession:
         return self.list(directory, cancel)
 
     def listing(self, directory, cancel, change=None):
-        return list_directory(None, directory, cancel, change, session=self.sftp)
+        """List directory, after making change if given. A listing that failed because the
+        connection was lost is tried once more over a new one; a change is not, as it may have
+        been made before the connection went."""
+        try:
+            return self.guarded(cancel, list_directory, None, directory, cancel, change, self.sftp)
+        except Reconnected as error:
+            if change is not None:
+                raise RuntimeError(f"{error} (the SSH connection was lost and has been opened again; "
+                                   "check whether the change was made)") from error
+        return list_directory(None, directory, cancel, session=self.sftp)
 
     def list(self, directory, cancel):
         return self.listing(directory, cancel)
@@ -545,10 +651,14 @@ class RemoteSession:
         """
         process = subprocess.Popen(self.ssh(logging + script), stdin=subprocess.PIPE, stdout=errors,
                                    stderr=subprocess.STDOUT)
+        failed = False
         try:
             process.stdin.write(secret.encode("ascii") + b"\n")
             process.stdin.flush()
             yield process
+        except BaseException:
+            failed = True
+            raise
         finally:
             try:
                 process.stdin.close()
@@ -559,7 +669,8 @@ class RemoteSession:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-                raise RuntimeError("SSH did not acknowledge remote shutdown") from None
+                if not failed:      # otherwise what went wrong is the error to tell
+                    raise RuntimeError("SSH did not acknowledge remote shutdown") from None
 
     @contextmanager
     def forward_download(self, cancel, remote_port):

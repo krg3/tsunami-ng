@@ -305,6 +305,60 @@ class Multiplexer(unittest.TestCase):
         session.close()
         self.assertNotEqual(subprocess.run(check, capture_output=True).returncode, 0)
 
+    def lose_connection(self):
+        """Drop every SSH connection from the server's side, as a network change does."""
+        for transport in self.transports:
+            transport.close()
+        self.transports.clear()
+
+    def test_listing_logs_in_again_after_the_connection_is_lost(self):
+        (self.server_home / "file.txt").write_text("12345")
+        session = self.session()
+        session.list(".", Event())
+        self.lose_connection()
+        _, entries = session.list(".", Event())
+        self.assertIn("file.txt", [name for name, *_ in entries])
+        self.assertEqual(session.logins, 2)
+        # The new login asked for the password again, through the same program.
+        self.assertEqual(self.askpass_log.read_text().count("password"), 2)
+
+    def test_change_is_not_repeated_after_the_connection_is_lost(self):
+        session = self.session()
+        session.list(".", Event())
+        self.lose_connection()
+        with self.assertRaisesRegex(RuntimeError, "opened again"):
+            session.make_directory("made", ".", Event())
+        self.assertFalse((self.server_home / "made").exists())
+        # The connection works again for what comes next.
+        _, entries = session.make_directory("made", ".", Event())
+        self.assertIn("made", [name for name, *_ in entries])
+
+    def test_guarded_action_ends_in_reconnected(self):
+        import tsunami_ssh
+        from tsunami_ssh import run_client
+        session = self.session()
+        self.lose_connection()
+        with self.assertRaises(tsunami_ssh.Reconnected):
+            session.guarded(Event(), lambda: run_client(session.ssh("true"), Event(), timeout=20))
+        output, _ = run_client(session.ssh("echo back"), Event(), timeout=20)
+        self.assertEqual(output, b"back\n")
+        # A failure of the action's own, with the connection fine, is left as it is.
+        with self.assertRaisesRegex(RuntimeError, "nope"):
+            session.guarded(Event(), lambda: run_client(session.ssh("echo nope >&2; exit 3"), Event(), timeout=20))
+        self.assertEqual(session.logins, 2)
+
+    def test_refused_login_again_is_not_retried(self):
+        import tsunami_ssh
+        session = self.session()
+        self.lose_connection()
+        os.environ["TEST_ASKPASS_ANSWER"] = "wrong"
+        with self.assertRaisesRegex(RuntimeError, "logging in again failed.*Permission denied"):
+            session.list(".", Event())
+        self.assertTrue(session.lost)
+        os.environ["TEST_ASKPASS_ANSWER"] = PASSWORD
+        session.list(".", Event())
+        self.assertFalse(session.lost)
+
 
 if __name__ == "__main__":
     unittest.main()
